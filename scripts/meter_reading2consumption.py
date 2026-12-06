@@ -21,6 +21,84 @@ from openpyxl.utils import get_column_letter, column_index_from_string
 
 NUMBER_FORMAT = '#,##0.0000;[Red]-#,##0.0000'
 
+# A dataframe normally has one register column, '_value' (the SMGW case: the
+# sheets keep the layout they have always had). A database source with a
+# two-tariff meter adds '_value_ht' and '_value_nt': every month sheet then
+# gets one reading column per register and the Verbrauch sheet one block of
+# columns per register.
+REGISTER_COLS = ('_value', '_value_ht', '_value_nt')
+REGISTER_LABELS = ('Gesamt', 'HT', 'NT')
+
+
+def value_columns(df):
+    """The register columns present in df, in sheet order."""
+    return [c for c in REGISTER_COLS if c in df.columns]
+
+
+def register_labels(n):
+    return [None] if n == 1 else list(REGISTER_LABELS[:n])
+
+
+def sheet_value_letters(n):
+    """Column letters of the register columns in a month sheet (B, C, D)."""
+    return [get_column_letter(2 + k) for k in range(n)]
+
+
+def verbrauch_columns(n):
+    """Per register, the Verbrauch sheet letters (verbrauch, letzter wert, erster wert
+    Folgemonat, grenzwert). The first register keeps the classic B/D/F/G; the
+    time columns C and E are shared by all registers."""
+    cols = [('B', 'D', 'F', 'G')]
+    nxt = 8
+    for _ in range(1, n):
+        cols.append(tuple(get_column_letter(nxt + i) for i in range(4)))
+        nxt += 4
+    return cols
+
+
+def default_gaps_start_col(n):
+    """First free Verbrauch column (after a blank one) for the Luecken block."""
+    return 'I' if n == 1 else get_column_letter(8 + 4 * (n - 1) + 1)
+
+
+def month_headers(unit, n):
+    if n == 1:
+        return ["Zeit der Messung", f"Zählerstand [{unit}]", "Zähleridentifikation"]
+    return (["Zeit der Messung"] + [f"Zählerstand {lab} [{unit}]" for lab in register_labels(n)]
+            + ["Zähleridentifikation"])
+
+
+def verbrauch_headers(unit, n):
+    if n == 1:
+        return [
+            "Monat",
+            f"Verbrauch [{unit}]",
+            "Letzte Messung [Zeit]",
+            f"Letzte Messung [{unit}]",
+            "Erste Messung Folgemonat [Zeit]",
+            f"Erste Messung Folgemonat [{unit}]",
+            f"Grenzwert Monatsende [{unit}]",
+        ]
+    labels = register_labels(n)
+    first = labels[0]
+    headers = [
+        "Monat",
+        f"Verbrauch {first} [{unit}]",
+        "Letzte Messung [Zeit]",
+        f"Letzte Messung {first} [{unit}]",
+        "Erste Messung Folgemonat [Zeit]",
+        f"Erste Messung Folgemonat {first} [{unit}]",
+        f"Grenzwert Monatsende {first} [{unit}]",
+    ]
+    for lab in labels[1:]:
+        headers += [
+            f"Verbrauch {lab} [{unit}]",
+            f"Letzte Messung {lab} [{unit}]",
+            f"Erste Messung Folgemonat {lab} [{unit}]",
+            f"Grenzwert Monatsende {lab} [{unit}]",
+        ]
+    return headers
+
 NORMALIZE_AWK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "normalize_meter_csv.awk")
 
 def setup_logging(log_level=logging.INFO):
@@ -288,27 +366,25 @@ def set_dynamic_column_widths(ws, df, is_consumption=False):
         # eventual date/time or number display.
         for col, min_width in (('C', 20), ('D', 15), ('E', 20), ('F', 15), ('G', 15)):
             ws.column_dimensions[col].width = min(max(header_lengths[col], min_width) + 2, 35)
+        for letters in verbrauch_columns(len(value_columns(df)))[1:]:
+            for col in letters:
+                ws.column_dimensions[col].width = min(max(len(ws[f'{col}1'].value), 15) + 2, 35)
 
     else:
         # Monthly sheet columns
-        headers = ["Zeit der Messung", f"Zählerstand [kWh]", "Zähleridentifikation"]
-        header_lengths = {
-            'A': len(headers[0]),
-            'B': len(headers[1]),
-            'C': len(headers[2])
-        }
-        
-        content_lengths = {
-            'A': max(len(row[df.columns.get_loc('_time')].strftime("%d.%m.%Y %H:%M:%S")) for row in df.itertuples(index=False)),
-            'B': max(len(f"{v:,.4f}") if isinstance(v, (int, float)) else len(str(v)) 
-                   for v in df["_value"]),
-            'C': max(len(str(v)) for v in df["_measurement"])
-        }
-        
+        vcols = value_columns(df)
+        headers = month_headers("kWh", len(vcols))
+        meas_letter = get_column_letter(2 + len(vcols))
+
         # Apply widths with header consideration
-        ws.column_dimensions['A'].width = min(max(header_lengths['A'], content_lengths['A']) + 2, 22)
-        ws.column_dimensions['B'].width = min(max(header_lengths['B'], content_lengths['B']) + 2, 20)
-        ws.column_dimensions['C'].width = min(max(header_lengths['C'], content_lengths['C']) + 2, 35)
+        content_a = max(len(row[df.columns.get_loc('_time')].strftime("%d.%m.%Y %H:%M:%S")) for row in df.itertuples(index=False))
+        ws.column_dimensions['A'].width = min(max(len(headers[0]), content_a) + 2, 22)
+        for letter, header, col in zip(sheet_value_letters(len(vcols)), headers[1:-1], vcols):
+            content = max(len(f"{v:,.4f}") if isinstance(v, (int, float)) else len(str(v))
+                          for v in df[col])
+            ws.column_dimensions[letter].width = min(max(len(header), content) + 2, 20)
+        content_m = max(len(str(v)) for v in df["_measurement"])
+        ws.column_dimensions[meas_letter].width = min(max(len(headers[-1]), content_m) + 2, 35)
 
 def build_header_style():
     """Style dict shared by the initial-generation and append code paths."""
@@ -339,24 +415,27 @@ def build_month_sheet(wb, ws_consumption, year_month, month_df, unit, header_sty
     datetime_format = 'dd.mm.yyyy hh:mm:ss'
 
     # Create worksheet with German headers
+    vcols = value_columns(month_df)
+    n_reg = len(vcols)
     ws = wb.create_sheet(title=year_month)
-    ws.append(["Zeit der Messung", f"Zählerstand [{unit}]", "Zähleridentifikation"])
+    ws.append(month_headers(unit, n_reg))
 
     # Get column indices once
     time_idx = month_df.columns.get_loc('_time')
-    value_idx = month_df.columns.get_loc('_value')
+    value_idxs = [month_df.columns.get_loc(c) for c in vcols]
     meas_idx = month_df.columns.get_loc('_measurement')
 
     # Add data rows using column indices
     for row in month_df.itertuples(index=False):
         ws.append([
             row[time_idx].strftime("%d.%m.%Y %H:%M:%S"),
-            row[value_idx],
+            *[row[i] for i in value_idxs],
             row[meas_idx]
         ])
 
     # Apply German number formatting
-    apply_german_number_format(ws, value_col_idx=2)
+    for k in range(n_reg):
+        apply_german_number_format(ws, value_col_idx=2 + k)
 
     # Apply zebra formatting with borders
     apply_zebra_formatting(ws, header_style)
@@ -389,52 +468,54 @@ def build_month_sheet(wb, ws_consumption, year_month, month_df, unit, header_sty
         f"""=DATEVALUE(INDIRECT("'"&A{row_num}&"'!A2"))"""
         f"""+TIMEVALUE(INDIRECT("'"&A{row_num}&"'!A2"))"""
     )
-    letzter_wert = f"""=INDIRECT("'"&A{row_num}&"'!B2")"""
     erste_zeit_folgemonat = (
         f"""=IF(ISBLANK(A{next_row}),"","""
         f"""DATEVALUE(INDEX(INDIRECT("'"&A{next_row}&"'!A:A"),COUNTA(INDIRECT("'"&A{next_row}&"'!A:A"))))"""
         f"""+TIMEVALUE(INDEX(INDIRECT("'"&A{next_row}&"'!A:A"),COUNTA(INDIRECT("'"&A{next_row}&"'!A:A")))))"""
     )
-    erster_wert_folgemonat = (
-        f"""=IF(ISBLANK(A{next_row}),"","""
-        f"""INDEX(INDIRECT("'"&A{next_row}&"'!B:B"),COUNTA(INDIRECT("'"&A{next_row}&"'!A:A"))))"""
-    )
-    grenzwert = (
-        f"""=IF(ISBLANK(A{next_row}),D{row_num},"""
-        f"""D{row_num}+(F{row_num}-D{row_num})*"""
-        f"""(DATE(VALUE(LEFT(A{next_row},4)),VALUE(RIGHT(A{next_row},2)),1)-C{row_num})"""
-        f"""/(E{row_num}-C{row_num}))"""
-    )
-    if row_num == 2:
-        # Oldest month has no predecessor: use its own earliest reading.
-        verbrauch = (
-            f"""=G{row_num}-INDEX(INDIRECT("'"&A{row_num}&"'!B:B"),"""
-            f"""COUNTA(INDIRECT("'"&A{row_num}&"'!A:A")))"""
-        )
-    else:
-        verbrauch = f"=G{row_num}-G{row_num - 1}"
 
-    for col, value in enumerate(
-        (year_month, verbrauch, letzte_zeit, letzter_wert,
-         erste_zeit_folgemonat, erster_wert_folgemonat, grenzwert),
-        start=1,
-    ):
-        ws_consumption.cell(row=row_num, column=col, value=value)
+    # One block of formulas per register. The time columns (C, E) are shared;
+    # a single-register workbook is exactly the classic A-G layout.
+    cells = {'A': year_month, 'C': letzte_zeit, 'E': erste_zeit_folgemonat}
+    for sheet_col, (v, l, e, g) in zip(sheet_value_letters(n_reg), verbrauch_columns(n_reg)):
+        letzter_wert = f"""=INDIRECT("'"&A{row_num}&"'!{sheet_col}2")"""
+        erster_wert_folgemonat = (
+            f"""=IF(ISBLANK(A{next_row}),"","""
+            f"""INDEX(INDIRECT("'"&A{next_row}&"'!{sheet_col}:{sheet_col}"),COUNTA(INDIRECT("'"&A{next_row}&"'!A:A"))))"""
+        )
+        grenzwert = (
+            f"""=IF(ISBLANK(A{next_row}),{l}{row_num},"""
+            f"""{l}{row_num}+({e}{row_num}-{l}{row_num})*"""
+            f"""(DATE(VALUE(LEFT(A{next_row},4)),VALUE(RIGHT(A{next_row},2)),1)-C{row_num})"""
+            f"""/(E{row_num}-C{row_num}))"""
+        )
+        if row_num == 2:
+            # Oldest month has no predecessor: use its own earliest reading.
+            verbrauch = (
+                f"""={g}{row_num}-INDEX(INDIRECT("'"&A{row_num}&"'!{sheet_col}:{sheet_col}"),"""
+                f"""COUNTA(INDIRECT("'"&A{row_num}&"'!A:A")))"""
+            )
+        else:
+            verbrauch = f"={g}{row_num}-{g}{row_num - 1}"
+        cells.update({v: verbrauch, l: letzter_wert, e: erster_wert_folgemonat, g: grenzwert})
+
+    for letter, value in cells.items():
+        ws_consumption.cell(row=row_num, column=column_index_from_string(letter), value=value)
 
     # Apply number formats to the newly added row's formula cells
     # (openpyxl doesn't evaluate formulas, so this can't rely on the
     # isinstance-based apply_german_number_format() helper)
-    for col, fmt in (
-        (2, number_format), (3, datetime_format), (4, number_format),
-        (5, datetime_format), (6, number_format), (7, number_format),
-    ):
-        ws_consumption.cell(row=row_num, column=col).number_format = fmt
+    for letter in cells:
+        if letter == 'A':
+            continue
+        fmt = datetime_format if letter in ('C', 'E') else number_format
+        ws_consumption.cell(row=row_num, column=column_index_from_string(letter)).number_format = fmt
 
 
 PLAUSIBILITAETSTEST_LABEL = "Plausibilitätstest: jüngster Wert - ältester Wert"
 
 
-def add_summe_and_plausibility_rows(ws_consumption, last_month_row, header_style):
+def add_summe_and_plausibility_rows(ws_consumption, last_month_row, header_style, n_registers=1):
     """Append the fixed trailing block below the last month row: a blank
     spacer row, a "Summe" total, and a "Plausibilitaetstest" cross-check.
 
@@ -452,22 +533,24 @@ def add_summe_and_plausibility_rows(ws_consumption, last_month_row, header_style
     plausi_row = summe_row + 1
 
     ws_consumption.cell(row=summe_row, column=1, value="Summe")
-    ws_consumption.cell(row=summe_row, column=2, value=f"=SUM(B2:B{last_month_row})")
-    for col in (1, 2):
+    ws_consumption.cell(row=plausi_row, column=1, value=PLAUSIBILITAETSTEST_LABEL)
+    for sheet_col, (v, _l, _e, _g) in zip(sheet_value_letters(n_registers), verbrauch_columns(n_registers)):
+        vcol = column_index_from_string(v)
+        ws_consumption.cell(row=summe_row, column=vcol, value=f"=SUM({v}2:{v}{last_month_row})")
+        ws_consumption.cell(row=plausi_row, column=vcol, value=(
+            f"""=INDIRECT("'"&A{last_month_row}&"'!{sheet_col}2")-"""
+            f"""INDEX(INDIRECT("'"&A2&"'!{sheet_col}:{sheet_col}"),COUNTA(INDIRECT("'"&A2&"'!A:A")))"""
+        ))
+        ws_consumption.cell(row=summe_row, column=vcol).number_format = NUMBER_FORMAT
+        ws_consumption.cell(row=plausi_row, column=vcol).number_format = NUMBER_FORMAT
+    summe_cols = [1] + [column_index_from_string(v) for v, *_ in verbrauch_columns(n_registers)]
+    for col in summe_cols:
         cell = ws_consumption.cell(row=summe_row, column=col)
         for attr, value in header_style.items():
             setattr(cell, attr, value)
-    ws_consumption.cell(row=summe_row, column=2).number_format = NUMBER_FORMAT
-
-    ws_consumption.cell(row=plausi_row, column=1, value=PLAUSIBILITAETSTEST_LABEL)
-    ws_consumption.cell(row=plausi_row, column=2, value=(
-        f"""=INDIRECT("'"&A{last_month_row}&"'!B2")-"""
-        f"""INDEX(INDIRECT("'"&A2&"'!B:B"),COUNTA(INDIRECT("'"&A2&"'!A:A")))"""
-    ))
-    ws_consumption.cell(row=plausi_row, column=2).number_format = NUMBER_FORMAT
 
 
-def add_gaps_block(ws_consumption, gaps, start_col='I', logger=None):
+def add_gaps_block(ws_consumption, gaps, start_col='I', logger=None, title="Lücken (keine Daten vom SMGW)"):
     """Write a "Luecken" Start/Ende/Dauer block into the Verbrauch sheet.
 
     Folds generate_excel/add_gaps_to_verbrauch.py's layout directly into
@@ -505,7 +588,7 @@ def add_gaps_block(ws_consumption, gaps, start_col='I', logger=None):
     duration_fmt = "d hh:mm:ss"
 
     ws_consumption.merge_cells(f"{start_letter}1:{duration_letter}1")
-    ws_consumption[f"{start_letter}1"] = "Lücken (keine Daten vom SMGW)"
+    ws_consumption[f"{start_letter}1"] = title
     for addr in (f"{start_letter}1", f"{end_letter}1", f"{duration_letter}1"):
         ws_consumption[addr].font = header_font
         ws_consumption[addr].fill = header_fill
@@ -547,7 +630,8 @@ def add_gaps_block(ws_consumption, gaps, start_col='I', logger=None):
         logger.info(f"Added {len(gaps)} gap(s) to the Luecken block")
 
 
-def generate_excel_output(df, output_dir, measurement_name, unit, timezone, logger=None, add_gaps=False):
+def generate_excel_output(df, output_dir, measurement_name, unit, timezone, logger=None, add_gaps=False,
+                          gap_threshold=None, gap_title=None):
     """Generate Excel output with professional German formatting."""
     try:
         if logger:
@@ -566,15 +650,8 @@ def generate_excel_output(df, output_dir, measurement_name, unit, timezone, logg
 
         # ===== VERBRAUCH SHEET =====
         ws_consumption = wb.create_sheet(title="Verbrauch")
-        ws_consumption.append([
-            "Monat",
-            f"Verbrauch [{unit}]",
-            "Letzte Messung [Zeit]",
-            f"Letzte Messung [{unit}]",
-            "Erste Messung Folgemonat [Zeit]",
-            f"Erste Messung Folgemonat [{unit}]",
-            f"Grenzwert Monatsende [{unit}]",
-        ])
+        n_reg = len(value_columns(df))
+        ws_consumption.append(verbrauch_headers(unit, n_reg))
 
         # Apply header style
         for cell in ws_consumption[1]:
@@ -596,12 +673,18 @@ def generate_excel_output(df, output_dir, measurement_name, unit, timezone, logg
 
         # ===== SUMME / PLAUSIBILITAETSTEST =====
         last_month_row = ws_consumption.max_row
-        add_summe_and_plausibility_rows(ws_consumption, last_month_row, header_style)
+        add_summe_and_plausibility_rows(ws_consumption, last_month_row, header_style, n_registers=n_reg)
 
         # ===== LUECKEN (optional) =====
         if add_gaps:
-            gaps = find_gaps(sorted(df_excel['_time'].tolist(), reverse=True), timezone=timezone)
-            add_gaps_block(ws_consumption, gaps, logger=logger)
+            gap_kwargs = {} if gap_title is None else {"title": gap_title}
+            gaps = find_gaps(
+                sorted(df_excel['_time'].tolist(), reverse=True),
+                threshold=GAP_THRESHOLD if gap_threshold is None else gap_threshold,
+                timezone=timezone,
+            )
+            add_gaps_block(ws_consumption, gaps, start_col=default_gaps_start_col(n_reg), logger=logger,
+                           **gap_kwargs)
 
         # Save workbook
         wb.save(os.path.join(output_dir, output_filename))
@@ -764,7 +847,8 @@ def generate_xml_output(df, measurement_name, unit, timezone, logger=None):
             logger.error(f"Error generating XML: {str(e)}")
         raise
 
-def generate_output_files(df, output_dir, logger, measurement_name=None, unit="kWh", out_formats=None, timezone=None, add_gaps=False):
+def generate_output_files(df, output_dir, logger, measurement_name=None, unit="kWh", out_formats=None, timezone=None, add_gaps=False,
+                          gap_threshold=None, gap_title=None):
     """Generate output files in specified formats - one full set per
     distinct meter found in df["_measurement"], not one combined set.
 
@@ -806,7 +890,8 @@ def generate_output_files(df, output_dir, logger, measurement_name=None, unit="k
 
         if "excel" in out_formats:
             try:
-                excel_file = generate_excel_output(meter_df, output_dir, this_name, unit, timezone, logger, add_gaps)
+                excel_file = generate_excel_output(meter_df, output_dir, this_name, unit, timezone, logger, add_gaps,
+                                                   gap_threshold=gap_threshold, gap_title=gap_title)
                 output_files.append(excel_file)
                 logger.info(f"Created Excel file: {excel_file}")
             except Exception as e:
@@ -1057,6 +1142,137 @@ def load_raw_export_folder(folder, meter, lo_iso, hi_iso, timezone, divisor, log
     return df
 
 
+DB_REGISTER_COLUMNS = {
+    '_value': 'SML_1_8_0__Bezug_Gesamt',
+    '_value_ht': 'SML_1_8_1__Bezug_HT',
+    '_value_nt': 'SML_1_8_2__Bezug_NT',
+}
+DB_GAP_TITLE = "Lücken (keine Daten in der Datenbank)"
+
+
+def decode_meter_number(hex_id):
+    """Readable meter number from the hex-encoded SML 96.1.0 (server id).
+
+    Same decoding as get_meter_number() in presentation/email: one byte
+    Sparte, three ASCII bytes manufacturer, one byte Fabrikationsblock and
+    the serial number as a decimal number, shown like "1 ABC01 1234 5678".
+    """
+    h = (hex_id or "").strip()
+    if len(h) < 14 or not re.fullmatch(r'[0-9A-Fa-f]+', h):
+        raise ValueError(f"Cannot decode meter number from {hex_id!r}")
+    sparte = int(h[2:4], 16)
+    hersteller = bytes.fromhex(h[4:10]).decode('ascii')
+    block = f"{int(h[10:12], 16):02d}"
+    nummer = str(int(h[12:], 16)).zfill(8)[:8]
+    return f"{sparte} {hersteller}{block} {nummer[:4]} {nummer[4:]}"
+
+
+def parse_resolution(text):
+    """Reading interval as a Timedelta ("15min", "30min", "1h", "2h", ...).
+
+    Buckets sit on the UTC grid (Berlin's offsets are whole hours, so the
+    grid is the same on the local clock), which requires an interval that
+    divides a day evenly.
+    """
+    try:
+        res = pd.Timedelta(text)
+    except ValueError:
+        raise ValueError(f"Cannot parse resolution {text!r} (examples: 15min, 30min, 1h, 2h)")
+    if res < pd.Timedelta(minutes=1) or res > pd.Timedelta(hours=12) or pd.Timedelta(days=1) % res:
+        raise ValueError(
+            f"Resolution {text!r} must be between 1min and 12h and divide a day evenly "
+            "(for example 15min, 30min, 1h, 2h, 6h)"
+        )
+    return res
+
+
+def floor_since(since_utc, resolution):
+    """Lower bound of an incremental read, moved back to a bucket boundary."""
+    return pd.Timestamp(since_utc).floor(resolution)
+
+
+def pick_readings(df_utc, resolution):
+    """One reading per resolution bucket: the first one at or after the bucket start.
+
+    df_utc has a naive UTC '_time' column. Returns the picked rows sorted
+    newest-first (by UTC), still with UTC times.
+    """
+    df = df_utc.sort_values('_time', kind='stable')
+    bucket = df['_time'].dt.floor(resolution)
+    picked = df[~bucket.duplicated(keep='first')]
+    return picked.sort_values('_time', ascending=False, kind='stable')
+
+
+def utc_to_local_naive(times_utc, timezone):
+    """Naive UTC datetimes -> naive wall clock of `timezone` (DST-correct)."""
+    return times_utc.dt.tz_localize('UTC').dt.tz_convert(pytz.timezone(timezone)).dt.tz_localize(None)
+
+
+def load_from_database(db_config, device_id, resolution, timezone, since_utc=None, meter=None, logger=None):
+    """Read the three SML registers from the telegraf MySQL/MariaDB table
+    tasmota_<device_id>_SENSOR and return a dataframe for the workbook code.
+
+    `_time` is the naive local (`timezone`) wall clock, readings are one per
+    `resolution` bucket. The readable meter number comes from `meter` or is
+    decoded from the table's SML_96_1_0.
+    """
+    if not re.fullmatch(r'[A-Za-z0-9_]+', device_id or ""):
+        raise ValueError(f"Invalid device id {device_id!r}")
+    import mysql.connector  # imported here: the SMGW paths do not need it
+
+    table = f"tasmota_{device_id}_SENSOR"
+    cols = ", ".join(f"`{c}`" for c in DB_REGISTER_COLUMNS.values())
+    query = f"SELECT `time`, {cols} FROM `{table}` WHERE `{DB_REGISTER_COLUMNS['_value']}` IS NOT NULL"
+    params = []
+    if since_utc is not None:
+        # Start on a bucket boundary: a cut inside a bucket would pick a later
+        # reading as its representative than a full run does, and the merge
+        # would then see a second, different row for that interval.
+        since_utc = floor_since(since_utc, resolution)
+        query += " AND `time` >= %s"
+        params.append(since_utc.strftime("%Y-%m-%d %H:%M:%S"))
+    query += " ORDER BY `time`"
+
+    conn = mysql.connector.connect(**db_config)
+    try:
+        cur = conn.cursor()
+        cur.execute(query, params)
+        rows = cur.fetchall()
+        if meter is None:
+            cur.execute(f"SELECT `SML_96_1_0` FROM `{table}` WHERE `SML_96_1_0` IS NOT NULL "
+                        "ORDER BY `time` DESC LIMIT 1")
+            row = cur.fetchone()
+            if not row:
+                raise ValueError(f"No SML_96_1_0 (meter id) in {table} and no --meter given")
+            meter = decode_meter_number(row[0])
+        cur.close()
+    finally:
+        conn.close()
+
+    df = pd.DataFrame(rows, columns=['_time', *DB_REGISTER_COLUMNS])
+    if logger:
+        logger.info(f"Read {len(df)} reading(s) from {table}")
+    return frame_from_readings(df, resolution, timezone, meter, logger)
+
+
+def frame_from_readings(df, resolution, timezone, meter, logger=None):
+    """Raw DB readings (UTC `_time`, three register columns) -> workbook frame."""
+    if df.empty:
+        return pd.DataFrame(columns=['_time', *DB_REGISTER_COLUMNS, '_measurement'])
+    df = df.copy()
+    df['_time'] = pd.to_datetime(df['_time']).dt.floor('s')
+    df = df.dropna(subset=list(DB_REGISTER_COLUMNS))
+    for c in DB_REGISTER_COLUMNS:
+        df[c] = df[c].astype(float)
+    picked = pick_readings(df, resolution)
+    if logger:
+        logger.info(f"Kept {len(picked)} reading(s) at a resolution of {resolution}")
+    picked = picked.copy()
+    picked['_time'] = utc_to_local_naive(picked['_time'], timezone)
+    picked['_measurement'] = meter
+    return picked[['_time', *DB_REGISTER_COLUMNS, '_measurement']].reset_index(drop=True)
+
+
 MONTH_TAG_RE = re.compile(r'^\d{4}_\d{2}$')
 GAP_THRESHOLD = pd.Timedelta(minutes=20)
 
@@ -1107,12 +1323,17 @@ def find_gaps(sorted_desc_times, threshold=GAP_THRESHOLD, timezone='Europe/Berli
 
 
 def read_month_rows(ws):
-    """(datetime, time_str, value, meas) tuples for a month sheet's data rows."""
+    """(datetime, time_str, values, meas) tuples for a month sheet's data rows.
+
+    values is a tuple with one entry per register column (one for an SMGW
+    sheet; Gesamt/HT/NT for a database sheet).
+    """
     rows = []
-    for time_str, value, meas in ws.iter_rows(min_row=2, values_only=True):
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        time_str = row[0]
         if time_str is None:
             continue
-        rows.append((datetime.strptime(time_str, "%d.%m.%Y %H:%M:%S"), time_str, value, meas))
+        rows.append((datetime.strptime(time_str, "%d.%m.%Y %H:%M:%S"), time_str, tuple(row[1:-1]), row[-1]))
     return rows
 
 
@@ -1121,17 +1342,19 @@ def write_month_rows(ws, rows, header_style):
     must already be sorted newest-first."""
     if ws.max_row >= 2:
         ws.delete_rows(2, amount=ws.max_row - 1)
-    for _, time_str, value, meas in rows:
-        ws.append([time_str, value, meas])
-    apply_german_number_format(ws, value_col_idx=2)
+    n_reg = len(rows[0][2]) if rows else 1
+    for _, time_str, values, meas in rows:
+        ws.append([time_str, *values, meas])
+    for k in range(n_reg):
+        apply_german_number_format(ws, value_col_idx=2 + k)
     apply_zebra_formatting(ws, header_style)
     width_df = pd.DataFrame(
-        [(r[0], r[2], r[3]) for r in rows], columns=['_time', '_value', '_measurement']
+        [(r[0], *r[2], r[3]) for r in rows], columns=['_time', *REGISTER_COLS[:n_reg], '_measurement']
     )
     set_dynamic_column_widths(ws, width_df)
 
 
-def merge_month_sheet(ws, month_df, header_style, timezone='Europe/Berlin'):
+def merge_month_sheet(ws, month_df, header_style, timezone='Europe/Berlin', gap_threshold=GAP_THRESHOLD):
     """Merge newly-normalized rows into an existing month sheet.
 
     Dedupes by exact timestamp (already-present readings are skipped),
@@ -1140,27 +1363,49 @@ def merge_month_sheet(ws, month_df, header_style, timezone='Europe/Berlin'):
     e.g. backfilling an archived day alongside topping up with today's live
     export in the same run.
     """
+    vcols = value_columns(month_df)
+    multi = len(vcols) > 1
     existing = read_month_rows(ws)
-    known_times = {r[1] for r in existing}
+    if existing and len(existing[0][2]) != len(vcols):
+        raise ValueError(
+            f"Sheet '{ws.title}' has {len(existing[0][2])} register column(s) but the new data has "
+            f"{len(vcols)} - a database workbook and an SMGW workbook cannot be merged"
+        )
+
+    # SMGW sheets: a reading is known by its time string. Database sheets
+    # also carry the Gesamt value in the key: in the repeated hour of the
+    # autumn DST change the local time of two different readings is
+    # identical, and only the value tells them apart.
+    def dup_key(time_str, values):
+        return (time_str, round(values[0], 6)) if multi else time_str
+
+    known = {dup_key(r[1], r[2]) for r in existing}
     time_idx = month_df.columns.get_loc('_time')
-    value_idx = month_df.columns.get_loc('_value')
+    value_idxs = [month_df.columns.get_loc(c) for c in vcols]
     meas_idx = month_df.columns.get_loc('_measurement')
 
     added = 0
     for row in month_df.itertuples(index=False):
         dt = row[time_idx]
         time_str = dt.strftime("%d.%m.%Y %H:%M:%S")
-        if time_str in known_times:
+        values = tuple(row[i] for i in value_idxs)
+        key = dup_key(time_str, values)
+        if key in known:
             continue
-        existing.append((dt, time_str, row[value_idx], row[meas_idx]))
-        known_times.add(time_str)
+        existing.append((dt, time_str, values, row[meas_idx]))
+        known.add(key)
         added += 1
 
-    existing.sort(key=lambda r: r[0], reverse=True)
+    if multi:
+        # Cumulative registers only grow: the value orders the two passes
+        # through the repeated autumn hour that share one local time.
+        existing.sort(key=lambda r: (r[0], r[2][0]), reverse=True)
+    else:
+        existing.sort(key=lambda r: r[0], reverse=True)
     if added:
         write_month_rows(ws, existing, header_style)
 
-    gaps = find_gaps([r[0] for r in existing], timezone=timezone)
+    gaps = find_gaps([r[0] for r in existing], threshold=gap_threshold, timezone=timezone)
     return added, gaps
 
 
@@ -1176,23 +1421,24 @@ def find_last_month_row(ws_consumption):
     return last
 
 
-def extend_summe_formula(ws_consumption, old_last_row, new_last_row, logger=None):
+def extend_summe_formula(ws_consumption, old_last_row, new_last_row, logger=None, columns=('B',)):
     """Bump a hand-added 'Summe' row's =SUM(B<start>:B<old_last_row>) total
     to cover the newly-inserted month rows too. Only touches cells matching
     that exact pattern - any other custom formula in/after the Summe row is
     left untouched, since this workbook's Verbrauch sheet carries hand-added
     columns/blocks this script has no business rewriting."""
-    pattern = re.compile(rf'^=SUM\((\$?[A-Z]+)(\d+):(\$?)B{old_last_row}\)$')
     patched = 0
-    for row in ws_consumption.iter_rows():
-        for cell in row:
-            if cell.value == "Summe" and cell.column == 1:
-                for c in row:
-                    if isinstance(c.value, str):
-                        m = pattern.match(c.value)
-                        if m:
-                            c.value = f"=SUM({m.group(1)}{m.group(2)}:{m.group(3)}B{new_last_row})"
-                            patched += 1
+    for col_letter in columns:
+        pattern = re.compile(rf'^=SUM\((\$?[A-Z]+)(\d+):(\$?){col_letter}{old_last_row}\)$')
+        for row in ws_consumption.iter_rows():
+            for cell in row:
+                if cell.value == "Summe" and cell.column == 1:
+                    for c in row:
+                        if isinstance(c.value, str):
+                            m = pattern.match(c.value)
+                            if m:
+                                c.value = f"=SUM({m.group(1)}{m.group(2)}:{m.group(3)}{col_letter}{new_last_row})"
+                                patched += 1
     if logger:
         if patched:
             logger.info(f"Extended {patched} 'Summe' SUM(...) formula(s) to include the new month row(s)")
@@ -1203,7 +1449,7 @@ def extend_summe_formula(ws_consumption, old_last_row, new_last_row, logger=None
             )
 
 
-def restyle_summe_row(ws_consumption, header_style):
+def restyle_summe_row(ws_consumption, header_style, columns=(1, 2)):
     """Re-apply header-style coloring to a "Summe" row's A/B cells.
 
     apply_zebra_formatting() has no way to skip specific rows - it
@@ -1214,31 +1460,32 @@ def restyle_summe_row(ws_consumption, header_style):
     for row in ws_consumption.iter_rows():
         for cell in row:
             if cell.column == 1 and cell.value == "Summe":
-                for col in (1, 2):
+                for col in columns:
                     c = ws_consumption.cell(row=cell.row, column=col)
                     for attr, value in header_style.items():
                         setattr(c, attr, value)
 
 
-def extend_plausibilitaetstest_formula(ws_consumption, old_last_row, new_last_row, logger=None):
+def extend_plausibilitaetstest_formula(ws_consumption, old_last_row, new_last_row, logger=None, n_registers=1):
     """Bump add_summe_and_plausibility_rows()'s Plausibilitaetstest row's
     reference to the last month's own sheet (A{old_last_row}) so it still
     points at the newest month after new rows are inserted above it."""
-    pattern = re.compile(
-        rf'^=INDIRECT\("\'"&A{old_last_row}&"\'!B2"\)-'
-        rf'INDEX\(INDIRECT\("\'"&A2&"\'!B:B"\),COUNTA\(INDIRECT\("\'"&A2&"\'!A:A"\)\)\)$'
-    )
     patched = 0
-    for row in ws_consumption.iter_rows():
-        for cell in row:
-            if cell.value == PLAUSIBILITAETSTEST_LABEL and cell.column == 1:
-                for c in row:
-                    if isinstance(c.value, str) and pattern.match(c.value):
-                        c.value = (
-                            f"""=INDIRECT("'"&A{new_last_row}&"'!B2")-"""
-                            f"""INDEX(INDIRECT("'"&A2&"'!B:B"),COUNTA(INDIRECT("'"&A2&"'!A:A")))"""
-                        )
-                        patched += 1
+    for sheet_col in sheet_value_letters(n_registers):
+        pattern = re.compile(
+            rf'^=INDIRECT\("\'"&A{old_last_row}&"\'!{sheet_col}2"\)-'
+            rf'INDEX\(INDIRECT\("\'"&A2&"\'!{sheet_col}:{sheet_col}"\),COUNTA\(INDIRECT\("\'"&A2&"\'!A:A"\)\)\)$'
+        )
+        for row in ws_consumption.iter_rows():
+            for cell in row:
+                if cell.value == PLAUSIBILITAETSTEST_LABEL and cell.column == 1:
+                    for c in row:
+                        if isinstance(c.value, str) and pattern.match(c.value):
+                            c.value = (
+                                f"""=INDIRECT("'"&A{new_last_row}&"'!{sheet_col}2")-"""
+                                f"""INDEX(INDIRECT("'"&A2&"'!{sheet_col}:{sheet_col}"),COUNTA(INDIRECT("'"&A2&"'!A:A")))"""
+                            )
+                            patched += 1
     if logger:
         if patched:
             logger.info("Extended the Plausibilitaetstest row's reference to the new last month")
@@ -1262,7 +1509,8 @@ def collect_all_times(wb):
     for name in wb.sheetnames:
         if name == "Verbrauch":
             continue
-        for time_str, _value, _meas in wb[name].iter_rows(min_row=2, values_only=True):
+        for row in wb[name].iter_rows(min_row=2, values_only=True):
+            time_str = row[0]
             if time_str is not None:
                 times.append(datetime.strptime(time_str, "%d.%m.%Y %H:%M:%S"))
     return times
@@ -1289,7 +1537,8 @@ def clear_gaps_block(ws_consumption, start_col='I'):
             cell.number_format = 'General'
 
 
-def append_to_workbook(df, xlsx_path, unit, timezone='Europe/Berlin', logger=None, add_gaps=False):
+def append_to_workbook(df, xlsx_path, unit, timezone='Europe/Berlin', logger=None, add_gaps=False,
+                       gap_threshold=GAP_THRESHOLD, gap_title=None):
     """Merge readings into an already-generated workbook, in place.
 
     This is a real merge, not an append: readings can be older than, newer
@@ -1311,8 +1560,12 @@ def append_to_workbook(df, xlsx_path, unit, timezone='Europe/Berlin', logger=Non
     ws_consumption = wb["Verbrauch"]
     existing_months = {s for s in wb.sheetnames if s != "Verbrauch"}
 
-    df = df.sort_values('_time', ascending=False).copy()
+    df = df.sort_values('_time', ascending=False, kind='stable').copy()
     df["_year_month"] = df["_time"].dt.strftime("%Y_%m")
+    n_reg = len(value_columns(df))
+    summe_cols = [column_index_from_string(v) for v, *_ in verbrauch_columns(n_reg)]
+    gaps_col = default_gaps_start_col(n_reg)
+    gap_kwargs = {} if gap_title is None else {"title": gap_title}
 
     last_month_row_before = find_last_month_row(ws_consumption)
     had_trailing_rows_before = last_month_row_before < ws_consumption.max_row
@@ -1323,7 +1576,8 @@ def append_to_workbook(df, xlsx_path, unit, timezone='Europe/Berlin', logger=Non
     for year_month, month_df in df.groupby("_year_month"):
         if year_month in existing_months:
             ws = wb[year_month]
-            added, gaps = merge_month_sheet(ws, month_df, header_style, timezone=timezone)
+            added, gaps = merge_month_sheet(ws, month_df, header_style, timezone=timezone,
+                                            gap_threshold=gap_threshold)
             added_rows += added
             all_gaps.extend((year_month, *g) for g in gaps)
             if logger:
@@ -1342,15 +1596,18 @@ def append_to_workbook(df, xlsx_path, unit, timezone='Europe/Berlin', logger=Non
             new_month_count += 1
             added_rows += len(month_df)
             all_gaps.extend(
-                (year_month, *g) for g in find_gaps(sorted(month_df['_time'], reverse=True), timezone=timezone)
+                (year_month, *g) for g in find_gaps(
+                    sorted(month_df['_time'], reverse=True), threshold=gap_threshold, timezone=timezone)
             )
             if logger:
                 logger.info(f"Created new sheet '{year_month}' with {len(month_df)} row(s)")
 
     if new_month_count and had_trailing_rows_before:
         last_month_row_after = find_last_month_row(ws_consumption)
-        extend_summe_formula(ws_consumption, last_month_row_before, last_month_row_after, logger)
-        extend_plausibilitaetstest_formula(ws_consumption, last_month_row_before, last_month_row_after, logger)
+        extend_summe_formula(ws_consumption, last_month_row_before, last_month_row_after, logger,
+                             columns=[v for v, *_ in verbrauch_columns(n_reg)])
+        extend_plausibilitaetstest_formula(ws_consumption, last_month_row_before, last_month_row_after, logger,
+                                           n_registers=n_reg)
         trailing = ws_consumption.max_row - last_month_row_after
         if trailing and logger:
             logger.warning(
@@ -1365,12 +1622,12 @@ def append_to_workbook(df, xlsx_path, unit, timezone='Europe/Berlin', logger=Non
         # the sheet's used range - including "Summe"'s header-style A/B
         # coloring - so it has to be reapplied every time this runs, not
         # just when a new month was just added.
-        restyle_summe_row(ws_consumption, header_style)
+        restyle_summe_row(ws_consumption, header_style, columns=[1] + summe_cols if n_reg > 1 else (1, 2))
         if add_gaps:
             all_times = collect_all_times(wb)
-            full_gaps = find_gaps(sorted(all_times, reverse=True), timezone=timezone)
-            clear_gaps_block(ws_consumption)
-            add_gaps_block(ws_consumption, full_gaps, logger=logger)
+            full_gaps = find_gaps(sorted(all_times, reverse=True), threshold=gap_threshold, timezone=timezone)
+            clear_gaps_block(ws_consumption, start_col=gaps_col)
+            add_gaps_block(ws_consumption, full_gaps, start_col=gaps_col, logger=logger, **gap_kwargs)
         set_dynamic_column_widths(ws_consumption, df, is_consumption=True)
         wb.save(xlsx_path)
     wb.close()
@@ -1391,6 +1648,69 @@ def rename_with_new_end(xlsx_path, new_end):
     new_path = os.path.join(dirname, new_base)
     os.rename(xlsx_path, new_path)
     return new_path
+
+
+def run_from_database(args, parser, logger):
+    """--from-database: build or update the workbook from the telegraf table."""
+    missing = [name for name, val in (("--db-user", args.db_user), ("--db-password", args.db_password),
+                                      ("--db-name", args.db_name), ("--device-id", args.device_id)) if not val]
+    if missing:
+        parser.error(f"--from-database needs {', '.join(missing)} (or the METER_DB_*/METER_DEVICE_ID variables)")
+    if set(args.out_format) - {"excel", "none"}:
+        parser.error("--from-database writes Excel only (csv/json/xml carry a single register)")
+    try:
+        resolution = parse_resolution(args.resolution)
+    except ValueError as e:
+        parser.error(str(e))
+    gap_threshold = resolution * 4 / 3
+    db_config = {"host": args.db_host, "port": args.db_port, "user": args.db_user, "password": args.db_password,
+                 "database": args.db_name}
+    if args.db_host in ("localhost", "127.0.0.1", "::1"):
+        db_config["ssl_disabled"] = True  # loopback: nothing to protect, and no TLS handshake to fail
+    tz = pytz.timezone(args.timezone)
+
+    try:
+        since_utc = None
+        if args.append_to:
+            cutoff_before, last_sheet = get_workbook_cutoff(args.append_to, logger)
+            logger.info(f"Workbook's latest reading before this run is {cutoff_before} (sheet '{last_sheet}')")
+            # Local wall clock -> UTC; three days of overlap, the merge skips known readings.
+            since_utc = (tz.localize(cutoff_before).astimezone(pytz.utc).replace(tzinfo=None)
+                         - pd.Timedelta(days=3))
+
+        df = load_from_database(db_config, args.device_id, resolution, args.timezone,
+                                since_utc=since_utc, meter=args.meter, logger=logger)
+        if df.empty:
+            logger.info("No readings found in the database - nothing to do.")
+            return
+
+        if args.append_to:
+            added_rows, gaps = append_to_workbook(
+                df, args.append_to, args.unit, timezone=args.timezone, logger=logger,
+                add_gaps=args.add_gaps, gap_threshold=gap_threshold, gap_title=DB_GAP_TITLE)
+            if added_rows == 0:
+                logger.info("All readings were already present - workbook left unchanged.")
+            if gaps:
+                logger.warning(f"{len(gaps)} gap(s) over {gap_threshold} remain in the merged month(s):")
+                for year_month, start, end, duration in sorted(gaps, key=lambda g: g[1]):
+                    logger.warning(f"  {year_month}: {start} -> {end} ({duration})")
+            else:
+                logger.info(f"No gaps over {gap_threshold} remain in the merged month(s).")
+            if added_rows:
+                cutoff_after, _ = get_workbook_cutoff(args.append_to, logger)
+                new_path = rename_with_new_end(args.append_to, cutoff_after)
+                logger.info(f"Merged {added_rows} new row(s); workbook is now {new_path}")
+            return
+
+        output_files = generate_output_files(
+            df, args.output, logger, None, args.unit, args.out_format, args.timezone, args.add_gaps,
+            gap_threshold=gap_threshold, gap_title=DB_GAP_TITLE)
+        if not output_files and "none" not in args.out_format:
+            logger.error("No output files were created")
+            sys.exit(1)
+    except Exception as e:
+        logger.error(f"Database run failed: {str(e)}", exc_info=logger.level <= logging.DEBUG)
+        sys.exit(1)
 
 
 def main():
@@ -1424,6 +1744,31 @@ Examples:
     input_group.add_argument("--folder", help="Path to folder with CSV files (with --append-to: the raw export_*.csv folder)")
     input_group.add_argument("--file", help="Path to single CSV file")
     input_group.add_argument("--stdin", action="store_true", help="Read from stdin")
+    input_group.add_argument("--from-database", action="store_true",
+                             help="Read the readings (SML 1.8.0 Gesamt, 1.8.1 HT, 1.8.2 NT) from the "
+                                  "telegraf MariaDB/MySQL table tasmota_<device-id>_SENSOR (see "
+                                  "persistence/mysql). Writes one workbook with all three registers; "
+                                  "with --append-to, updates an existing one.")
+
+    # Database source (--from-database)
+    parser.add_argument("--db-host", default=os.environ.get("METER_DB_HOST", "localhost"),
+                       help="Database host (default: $METER_DB_HOST or localhost)")
+    parser.add_argument("--db-port", type=int, default=int(os.environ.get("METER_DB_PORT", "3306")),
+                       help="Database port (default: $METER_DB_PORT or 3306)")
+    parser.add_argument("--db-user", default=os.environ.get("METER_DB_USER"),
+                       help="Database user (default: $METER_DB_USER; needs SELECT only)")
+    parser.add_argument("--db-password", default=os.environ.get("METER_DB_PASSWORD"),
+                       help="Database password (default: $METER_DB_PASSWORD - prefer the "
+                            "environment to keeping it on the command line)")
+    parser.add_argument("--db-name", default=os.environ.get("METER_DB_NAME"),
+                       help="Database name (default: $METER_DB_NAME)")
+    parser.add_argument("--device-id", default=os.environ.get("METER_DEVICE_ID"),
+                       help="Device id of the raw table tasmota_<device-id>_SENSOR "
+                            "(default: $METER_DEVICE_ID)")
+    parser.add_argument("--resolution", default="1h",
+                       help="Reading interval of the workbook for --from-database: the first reading of "
+                            "every interval is kept (default: 1h; examples: 15min, 30min, 2h). Must "
+                            "divide a day. Gaps are reported above 4/3 of this interval.")
 
     # Append mode: update an existing workbook instead of generating a new one
     parser.add_argument("--append-to", metavar="XLSX",
@@ -1488,6 +1833,10 @@ Applies to all output formats""",
         parser.error("--keep-every must be >= 0")
     
     logger = setup_logging(getattr(logging, args.log_level))
+
+    if args.from_database:
+        run_from_database(args, parser, logger)
+        return
 
     if args.append_to:
         if not args.folder:

@@ -211,6 +211,7 @@ presentation:
   - [`persistence/mysql/temperature/`](persistence/mysql/temperature/README.md) - optional: time-weighted
     average temperature (hour … year) of an rtl_433 sensor
 - [`presentation/email/`](presentation/email/README.md) - daily/monthly HTML mail report (optionally with temperature columns)
+- [`presentation/excel/`](presentation/excel/README.md) - Excel workbook (Gesamt/HT/NT, monthly consumption) built from the database with `meter_reading2consumption.py --from-database`
 - [`presentation/website/`](presentation/website/README.md) - archive page for past reports
 - [`presentation/rss/`](presentation/rss/README.md) - live RSS/JSON feed of the latest reading
 
