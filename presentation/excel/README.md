@@ -54,7 +54,11 @@ XLSX=$(ls -t /path/to/workbooks/*_from_*.xlsx | head -1)
 python3 scripts/meter_reading2consumption.py --from-database --append-to "$XLSX" --add-gaps
 ```
 
-Options: `--resolution 15min` for a finer sheet, `--meter` to name the meter yourself
+Options: `--annual-reading-date 10-31` adds the table **Zählerstand zum Stichtag** (the reading
+on that day of every year and the consumption since the year before, same rule as the mail
+report) below the `Plausibilitätstest` row, after two empty rows; the default is
+`$REPORT_ANNUAL_READING_DATE`. It also works for the SMGW workbook (`--annual-reading-date 03-31`,
+Gesamt only). `--start-date 2025-08-01` ignores earlier readings. `--resolution 15min` for a finer sheet, `--meter` to name the meter yourself
 instead of decoding it, `--db-host/--db-port` for a non-default server (for example an
 SSH tunnel). Only Excel output is available in this mode.
 

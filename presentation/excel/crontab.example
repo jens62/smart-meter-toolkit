@@ -6,6 +6,6 @@
 # 01:50: after the hourly readings of the day are in. The workbook name changes
 # after every merge, so the newest *_from_*.xlsx is looked up at run time.
 # The first workbook has to exist: create it once with
-#   meter_reading2consumption.py --from-database --add-gaps --output /path/to/workbooks
+#   meter_reading2consumption.py --from-database --add-gaps --annual-reading-date 10-31 --start-date 2025-08-01 --output /path/to/workbooks
 # NB: no log redirect to /dev/null - a failing run should leave a trace.
-50 1 * * * . ~/.config/three-phase-meter-mail.env && XLSX=$(ls -t /path/to/workbooks/*_from_*.xlsx | head -1) && /path/to/venv/bin/python /path/to/smart-meter-toolkit/scripts/meter_reading2consumption.py --from-database --append-to "$XLSX" --add-gaps >> /path/to/log/append-excel-db.log 2>&1
+50 1 * * * . ~/.config/three-phase-meter-mail.env && XLSX=$(ls -t /path/to/workbooks/*_from_*.xlsx | head -1) && /path/to/venv/bin/python /path/to/smart-meter-toolkit/scripts/meter_reading2consumption.py --from-database --annual-reading-date 10-31 --start-date 2025-08-01 --append-to "$XLSX" --add-gaps >> /path/to/log/append-excel-db.log 2>&1

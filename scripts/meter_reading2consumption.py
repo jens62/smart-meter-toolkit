@@ -5,12 +5,13 @@ import sys
 import re
 import glob
 import io
+import bisect
 import subprocess
 import tempfile
 import logging
 import pandas as pd
 import argparse
-from datetime import datetime
+from datetime import datetime, date, timedelta
 import pytz
 import json
 import xml.etree.ElementTree as ET
@@ -550,6 +551,146 @@ def add_summe_and_plausibility_rows(ws_consumption, last_month_row, header_style
             setattr(cell, attr, value)
 
 
+STICHTAG_TITLE = "Zählerstand zum Stichtag"
+
+
+def parse_annual_reading_date(value):
+    """'10-31' -> (10, 31) (the day of the year the energy provider's reading is due)."""
+    try:
+        parsed = datetime.strptime("2000-" + value, "%Y-%m-%d")   # 2000 is a leap year
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected MM-DD (e.g. 10-31), got {value!r}")
+    return parsed.month, parsed.day
+
+
+def stichtag_entries(rows, month, day, today):
+    """Meter reading as of the same date every year, newest year first.
+
+    rows: ascending (datetime, total, ht, nt) readings in local time; ht/nt may be None. The
+    reading of a date is the last one on or before that date (the last of the day; if the date has
+    no reading, e.g. after an outage, the last earlier one - `fallback` is then True and its real
+    time is kept). Dates that have not ended yet and years before the first reading are left out.
+    Same rule as annual_reading_rows() in presentation/email. `d_*` is the consumption since the
+    previous year's date, None for the oldest.
+    """
+    result = []
+    if not rows:
+        return result
+    times = [r[0] for r in rows]
+    for year in range(times[0].year, today.year + 1):
+        try:
+            nominal = date(year, month, day)
+        except ValueError:                       # 29 Feb in a non-leap year
+            nominal = None
+        cutoff = nominal if nominal else date(year, 3, 1) - timedelta(days=1)
+        if cutoff >= today:
+            continue
+        end = datetime(cutoff.year, cutoff.month, cutoff.day) + timedelta(days=1)
+        idx = bisect.bisect_left(times, end) - 1
+        if idx < 0:
+            continue
+        time_, total, ht, nt = rows[idx]
+        result.append({"year": year, "nominal": nominal, "time": time_, "total": total, "ht": ht, "nt": nt,
+                       "fallback": nominal is None or time_.date() != nominal})
+    result.sort(key=lambda r: r["year"])
+    for prev, cur in zip([None] + result, result):
+        for key in ("total", "ht", "nt"):
+            cur["d_" + key] = (None if prev is None or cur[key] is None or prev[key] is None
+                               else cur[key] - prev[key])
+    result.reverse()
+    return result
+
+
+def clear_stichtag_block(ws_consumption):
+    """Remove a Stichtag table written by write_stichtag_block() (A-G, from its title row down)."""
+    start = None
+    for r in range(1, ws_consumption.max_row + 1):
+        if str(ws_consumption.cell(row=r, column=1).value or "").startswith(STICHTAG_TITLE):
+            start = r
+            break
+    if start is None:
+        return
+    last = ws_consumption.max_row
+    for merged_range in list(ws_consumption.merged_cells.ranges):
+        if merged_range.min_row >= start and merged_range.max_col <= 7:
+            ws_consumption.unmerge_cells(str(merged_range))
+    for r in range(start, last + 1):
+        for c in range(1, 8):
+            ws_consumption._cells.pop((r, c), None)
+
+
+def write_stichtag_block(ws_consumption, entries, month, day, n_registers, header_style):
+    """Write the 'Zählerstand zum Stichtag' table below the Plausibilitätstest row, after two
+    empty rows. Static values (no formulas): it is rewritten on every run."""
+    if not entries:
+        return
+    plausi_row = None
+    for r in range(2, ws_consumption.max_row + 1):
+        if ws_consumption.cell(row=r, column=1).value == PLAUSIBILITAETSTEST_LABEL:
+            plausi_row = r
+    if plausi_row is None:
+        return
+    title_row = plausi_row + 3
+    n = n_registers
+    labels = ["Gesamt (1.8.0)", "HT (1.8.1)", "NT (1.8.2)"][:n] if n > 1 else ["Gesamt (1.8.0)"]
+    fmt = '#,##0.000;[Red]-#,##0.000'
+    border = header_style['border']
+
+    def style_header(cell):
+        for attr, value in header_style.items():
+            setattr(cell, attr, value)
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    ws_consumption.cell(row=title_row, column=1, value=f"{STICHTAG_TITLE} {day:02d}.{month:02d}.").font = Font(bold=True)
+    r1, r2 = title_row + 1, title_row + 2
+    ws_consumption.cell(row=r1, column=1, value="Stichtag")
+    ws_consumption.merge_cells(start_row=r1, start_column=1, end_row=r2, end_column=1)
+    ws_consumption.cell(row=r1, column=2, value="Stand")
+    ws_consumption.cell(row=r1, column=2 + n, value="Verbrauch in Periode")
+    if n > 1:
+        ws_consumption.merge_cells(start_row=r1, start_column=2, end_row=r1, end_column=1 + n)
+        ws_consumption.merge_cells(start_row=r1, start_column=2 + n, end_row=r1, end_column=1 + 2 * n)
+    for k, label in enumerate(labels):
+        ws_consumption.cell(row=r2, column=2 + k, value=label)
+        ws_consumption.cell(row=r2, column=2 + n + k, value=label)
+    for r in (r1, r2):
+        for c in range(1, 2 + 2 * n):
+            style_header(ws_consumption.cell(row=r, column=c))
+
+    notes = []
+    row = r2
+    for e in entries:
+        row += 1
+        label = e["nominal"].strftime("%d.%m.%Y") if e["nominal"] else f"{day:02d}.{month:02d}.{e['year']}"
+        if e["fallback"]:
+            notes.append(f"* {label}: keine Ablesung an diesem Tag, letzte Ablesung davor am "
+                         f"{e['time'].strftime('%d.%m.%Y %H:%M')}.")
+            label += " *"
+        ws_consumption.cell(row=row, column=1, value=label)
+        keys = ["total", "ht", "nt"][:n]
+        for k, key in enumerate(keys):
+            ws_consumption.cell(row=row, column=2 + k, value=e[key]).number_format = fmt
+            ws_consumption.cell(row=row, column=2 + n + k, value=e["d_" + key]).number_format = fmt
+        for c in range(1, 2 + 2 * n):
+            cell = ws_consumption.cell(row=row, column=c)
+            cell.border = border
+            if c > 1:
+                cell.alignment = Alignment(horizontal="right")
+    for note in notes:
+        row += 1
+        ws_consumption.cell(row=row, column=1, value=note)
+
+
+def readings_for_stichtag(df):
+    """Ascending (datetime, total, ht, nt) rows from a workbook dataframe."""
+    cols = value_columns(df)
+    d = df.sort_values('_time')
+    rows = []
+    for t, *vals in d[['_time', *cols]].itertuples(index=False):
+        rows.append((t, vals[0], vals[1] if len(vals) > 1 else None, vals[2] if len(vals) > 2 else None))
+    return rows
+
+
 def add_gaps_block(ws_consumption, gaps, start_col='I', logger=None, title="Lücken (keine Daten vom SMGW)"):
     """Write a "Luecken" Start/Ende/Dauer block into the Verbrauch sheet.
 
@@ -631,8 +772,12 @@ def add_gaps_block(ws_consumption, gaps, start_col='I', logger=None, title="Lüc
 
 
 def generate_excel_output(df, output_dir, measurement_name, unit, timezone, logger=None, add_gaps=False,
-                          gap_threshold=None, gap_title=None):
-    """Generate Excel output with professional German formatting."""
+                          gap_threshold=None, gap_title=None, stichtag=None):
+    """Generate Excel output with professional German formatting.
+
+    stichtag: optional ((month, day), entries) - adds the "Zählerstand zum Stichtag" table below
+    the Plausibilitätstest row (entries from stichtag_entries()).
+    """
     try:
         if logger:
             logger.info("Generating Excel output...")
@@ -685,6 +830,11 @@ def generate_excel_output(df, output_dir, measurement_name, unit, timezone, logg
             )
             add_gaps_block(ws_consumption, gaps, start_col=default_gaps_start_col(n_reg), logger=logger,
                            **gap_kwargs)
+
+        # ===== STICHTAG (optional) =====
+        if stichtag is not None:
+            (st_month, st_day), st_entries = stichtag
+            write_stichtag_block(ws_consumption, st_entries, st_month, st_day, n_reg, header_style)
 
         # Save workbook
         wb.save(os.path.join(output_dir, output_filename))
@@ -848,7 +998,7 @@ def generate_xml_output(df, measurement_name, unit, timezone, logger=None):
         raise
 
 def generate_output_files(df, output_dir, logger, measurement_name=None, unit="kWh", out_formats=None, timezone=None, add_gaps=False,
-                          gap_threshold=None, gap_title=None):
+                          gap_threshold=None, gap_title=None, annual_reading_date=None, stichtag_rows=None, today=None):
     """Generate output files in specified formats - one full set per
     distinct meter found in df["_measurement"], not one combined set.
 
@@ -890,8 +1040,14 @@ def generate_output_files(df, output_dir, logger, measurement_name=None, unit="k
 
         if "excel" in out_formats:
             try:
+                stichtag = None
+                if annual_reading_date:
+                    rows = stichtag_rows if stichtag_rows is not None else readings_for_stichtag(meter_df)
+                    stichtag = (annual_reading_date,
+                                stichtag_entries(rows, *annual_reading_date, today or date.today()))
                 excel_file = generate_excel_output(meter_df, output_dir, this_name, unit, timezone, logger, add_gaps,
-                                                   gap_threshold=gap_threshold, gap_title=gap_title)
+                                                   gap_threshold=gap_threshold, gap_title=gap_title,
+                                                   stichtag=stichtag)
                 output_files.append(excel_file)
                 logger.info(f"Created Excel file: {excel_file}")
             except Exception as e:
@@ -1206,6 +1362,31 @@ def pick_readings(df_utc, resolution):
 def utc_to_local_naive(times_utc, timezone):
     """Naive UTC datetimes -> naive wall clock of `timezone` (DST-correct)."""
     return times_utc.dt.tz_localize('UTC').dt.tz_convert(pytz.timezone(timezone)).dt.tz_localize(None)
+
+
+def load_stichtag_rows(db_config, device_id, start_local=None):
+    """(local time, Gesamt, HT, NT) of the last reading of each local day, ascending, from the
+    daily rollup table - the same source as the mail report's Stichtag table."""
+    import mysql.connector
+    if not re.fullmatch(r'[A-Za-z0-9_]+', device_id or ""):
+        raise ValueError(f"Invalid device id {device_id!r}")
+    query = (f"SELECT `time`, `{DB_REGISTER_COLUMNS['_value']}`, `{DB_REGISTER_COLUMNS['_value_ht']}`, "
+             f"`{DB_REGISTER_COLUMNS['_value_nt']}` FROM `tasmota_{device_id}_SENSOR_CONSUMPTION_daily`")
+    params = []
+    if start_local is not None:
+        query += " WHERE `time` >= %s"
+        params.append(start_local.strftime("%Y-%m-%d %H:%M:%S"))
+    query += " ORDER BY `time`"
+    conn = mysql.connector.connect(**db_config)
+    try:
+        cur = conn.cursor()
+        cur.execute(query, params)
+        rows = [(r[0], float(r[1]), None if r[2] is None else float(r[2]), None if r[3] is None else float(r[3]))
+                for r in cur.fetchall() if r[1] is not None]
+        cur.close()
+    finally:
+        conn.close()
+    return rows
 
 
 def load_from_database(db_config, device_id, resolution, timezone, since_utc=None, meter=None, logger=None):
@@ -1538,7 +1719,8 @@ def clear_gaps_block(ws_consumption, start_col='I'):
 
 
 def append_to_workbook(df, xlsx_path, unit, timezone='Europe/Berlin', logger=None, add_gaps=False,
-                       gap_threshold=GAP_THRESHOLD, gap_title=None):
+                       gap_threshold=GAP_THRESHOLD, gap_title=None, annual_reading_date=None,
+                       stichtag_rows=None, today=None):
     """Merge readings into an already-generated workbook, in place.
 
     This is a real merge, not an append: readings can be older than, newer
@@ -1567,6 +1749,10 @@ def append_to_workbook(df, xlsx_path, unit, timezone='Europe/Berlin', logger=Non
     gaps_col = default_gaps_start_col(n_reg)
     gap_kwargs = {} if gap_title is None else {"title": gap_title}
 
+    if annual_reading_date:
+        # The table sits below the Summe rows and would be shifted by inserted month rows
+        # (openpyxl does not move merged cells): take it out now, write it again at the end.
+        clear_stichtag_block(ws_consumption)
     last_month_row_before = find_last_month_row(ws_consumption)
     had_trailing_rows_before = last_month_row_before < ws_consumption.max_row
     new_month_count = 0
@@ -1629,6 +1815,18 @@ def append_to_workbook(df, xlsx_path, unit, timezone='Europe/Berlin', logger=Non
             clear_gaps_block(ws_consumption, start_col=gaps_col)
             add_gaps_block(ws_consumption, full_gaps, start_col=gaps_col, logger=logger, **gap_kwargs)
         set_dynamic_column_widths(ws_consumption, df, is_consumption=True)
+        if annual_reading_date:
+            rows = stichtag_rows
+            if rows is None:
+                rows = []
+                for name in sorted(wb.sheetnames):
+                    if MONTH_TAG_RE.match(name):
+                        for dt, _ts, vals, _m in read_month_rows(wb[name]):
+                            v = list(vals) + [None, None]
+                            rows.append((dt, v[0], v[1], v[2]))
+                rows.sort(key=lambda r: r[0])
+            write_stichtag_block(ws_consumption, stichtag_entries(rows, *annual_reading_date, today or date.today()),
+                                 *annual_reading_date, n_reg, header_style)
         wb.save(xlsx_path)
     wb.close()
     return added_rows, all_gaps
@@ -1668,15 +1866,24 @@ def run_from_database(args, parser, logger):
     if args.db_host in ("localhost", "127.0.0.1", "::1"):
         db_config["ssl_disabled"] = True  # loopback: nothing to protect, and no TLS handshake to fail
     tz = pytz.timezone(args.timezone)
+    start_local = None
+    if args.start_date:
+        try:
+            start_local = datetime.strptime(args.start_date, "%Y-%m-%d")
+        except ValueError:
+            parser.error(f"--start-date: expected YYYY-MM-DD, got {args.start_date!r}")
+    start_utc = (tz.localize(start_local).astimezone(pytz.utc).replace(tzinfo=None) if start_local else None)
 
     try:
-        since_utc = None
+        since_utc = start_utc
         if args.append_to:
             cutoff_before, last_sheet = get_workbook_cutoff(args.append_to, logger)
             logger.info(f"Workbook's latest reading before this run is {cutoff_before} (sheet '{last_sheet}')")
             # Local wall clock -> UTC; three days of overlap, the merge skips known readings.
             since_utc = (tz.localize(cutoff_before).astimezone(pytz.utc).replace(tzinfo=None)
                          - pd.Timedelta(days=3))
+            if start_utc is not None:
+                since_utc = max(since_utc, start_utc)
 
         df = load_from_database(db_config, args.device_id, resolution, args.timezone,
                                 since_utc=since_utc, meter=args.meter, logger=logger)
@@ -1684,10 +1891,16 @@ def run_from_database(args, parser, logger):
             logger.info("No readings found in the database - nothing to do.")
             return
 
+        stichtag_rows = None
+        if args.annual_reading_date:
+            stichtag_rows = load_stichtag_rows(db_config, args.device_id, start_local)
+        today = datetime.now(tz).date()
+
         if args.append_to:
             added_rows, gaps = append_to_workbook(
                 df, args.append_to, args.unit, timezone=args.timezone, logger=logger,
-                add_gaps=args.add_gaps, gap_threshold=gap_threshold, gap_title=DB_GAP_TITLE)
+                add_gaps=args.add_gaps, gap_threshold=gap_threshold, gap_title=DB_GAP_TITLE,
+                annual_reading_date=args.annual_reading_date, stichtag_rows=stichtag_rows, today=today)
             if added_rows == 0:
                 logger.info("All readings were already present - workbook left unchanged.")
             if gaps:
@@ -1704,7 +1917,8 @@ def run_from_database(args, parser, logger):
 
         output_files = generate_output_files(
             df, args.output, logger, None, args.unit, args.out_format, args.timezone, args.add_gaps,
-            gap_threshold=gap_threshold, gap_title=DB_GAP_TITLE)
+            gap_threshold=gap_threshold, gap_title=DB_GAP_TITLE,
+            annual_reading_date=args.annual_reading_date, stichtag_rows=stichtag_rows, today=today)
         if not output_files and "none" not in args.out_format:
             logger.error("No output files were created")
             sys.exit(1)
@@ -1804,6 +2018,15 @@ Examples:
                             "--append-to, rescans every month sheet from scratch on each run - not "
                             "just the ones this run touched - since new data can retroactively "
                             "close a gap in an older month.")
+    parser.add_argument("--annual-reading-date", type=parse_annual_reading_date,
+                       default=os.environ.get("REPORT_ANNUAL_READING_DATE") or None, metavar="MM-DD",
+                       help="Add a table 'Zählerstand zum Stichtag' below the Plausibilitätstest row of the "
+                            "Verbrauch sheet: the meter reading on this date of every year (e.g. 10-31, or "
+                            "03-31) and the consumption since the year before (default: "
+                            "$REPORT_ANNUAL_READING_DATE; none = no table). Excel output only.")
+    parser.add_argument("--start-date", metavar="YYYY-MM-DD",
+                       help="--from-database only: ignore readings before this local date (e.g. when the "
+                            "data of the first months was not stable)")
     parser.add_argument("--stdout-format", default="none",
                        choices=["none", "json", "csv", "xml"],
                        help="Output format for stdout")
@@ -1827,6 +2050,11 @@ Applies to all output formats""",
     )
 
     args = parser.parse_args()
+    if isinstance(args.annual_reading_date, str):
+        try:
+            args.annual_reading_date = parse_annual_reading_date(args.annual_reading_date)
+        except argparse.ArgumentTypeError as e:
+            parser.error(f"REPORT_ANNUAL_READING_DATE: {e}")
 
     # Validate downsampling parameter
     if args.keep_every < 0:
@@ -1862,7 +2090,8 @@ Applies to all output formats""",
                 return
 
             added_rows, gaps = append_to_workbook(
-                df, args.append_to, args.unit, timezone=args.timezone, logger=logger, add_gaps=args.add_gaps
+                df, args.append_to, args.unit, timezone=args.timezone, logger=logger, add_gaps=args.add_gaps,
+                annual_reading_date=args.annual_reading_date
             )
             if added_rows == 0:
                 logger.info("All readings in the folder were already present - workbook left unchanged.")
@@ -1933,7 +2162,8 @@ Applies to all output formats""",
         
         # Handle file outputs
         output_files = generate_output_files(
-            df, args.output, logger, None, args.unit, args.out_format, args.timezone, args.add_gaps
+            df, args.output, logger, None, args.unit, args.out_format, args.timezone, args.add_gaps,
+            annual_reading_date=args.annual_reading_date
         )
         
         if not output_files and "none" not in args.out_format:

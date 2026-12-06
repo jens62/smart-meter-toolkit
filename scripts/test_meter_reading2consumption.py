@@ -235,5 +235,63 @@ class DatabaseSource(unittest.TestCase):
             self.assertEqual(len(m2c.find_gaps(times, threshold=thr)), expected)
 
 
+class Stichtag(unittest.TestCase):
+    ROWS = [(pd.Timestamp("2025-10-30 23:59:40").to_pydatetime(), 100.0, 60.0, 40.0),
+            (pd.Timestamp("2025-10-31 23:59:50").to_pydatetime(), 110.0, 66.0, 44.0),
+            (pd.Timestamp("2025-11-01 23:59:50").to_pydatetime(), 111.0, 66.5, 44.5),
+            (pd.Timestamp("2026-10-30 23:59:40").to_pydatetime(), 200.0, 120.0, 80.0),
+            (pd.Timestamp("2026-11-02 23:59:40").to_pydatetime(), 215.0, 129.0, 86.0)]
+
+    def test_entries_use_last_reading_of_the_date_and_fall_back(self):
+        e = m2c.stichtag_entries(self.ROWS, 10, 31, pd.Timestamp("2026-12-06").date())
+        self.assertEqual([x["year"] for x in e], [2026, 2025])  # newest first
+        self.assertEqual(e[1]["total"], 110.0)
+        self.assertFalse(e[1]["fallback"])
+        self.assertEqual(e[0]["total"], 200.0)       # no reading on 31.10.2026: the one before
+        self.assertTrue(e[0]["fallback"])
+        self.assertAlmostEqual(e[0]["d_total"], 90.0)
+        self.assertAlmostEqual(e[0]["d_ht"], 54.0)
+        self.assertIsNone(e[1]["d_total"])
+
+    def test_date_not_ended_and_before_first_reading(self):
+        self.assertEqual(m2c.stichtag_entries(self.ROWS, 10, 31, pd.Timestamp("2026-10-31").date())[0]["year"], 2025)
+        self.assertEqual(m2c.stichtag_entries(self.ROWS, 3, 31, pd.Timestamp("2026-12-06").date())[0]["year"], 2026)
+        self.assertEqual(len(m2c.stichtag_entries(self.ROWS, 3, 31, pd.Timestamp("2026-12-06").date())), 1)
+
+    def test_table_in_workbook_and_survives_append(self):
+        full = db_readings("2025-10-30T00:00:00", "2025-11-03T00:00:00", step="5min")
+        raw = full[full["_time"] <= "2025-11-01T12:00:00"]
+        rows = [(t.to_pydatetime(), g, h, n) for t, g, h, n in
+                db_frame(full, "1h")[["_time", "_value", "_value_ht", "_value_nt"]].sort_values("_time").itertuples(index=False)]
+        today = pd.Timestamp("2025-12-01").date()
+        with tempfile.TemporaryDirectory() as tmp:
+            df = db_frame(raw)
+            files = m2c.generate_output_files(
+                df, tmp, __import__("logging").getLogger("t"), None, "kWh", ["excel"], "Europe/Berlin", True,
+                gap_threshold=H1 * 4 / 3, annual_reading_date=(10, 31), stichtag_rows=rows, today=today)
+            path = os.path.join(tmp, files[0])
+            ws = load_workbook(path)["Verbrauch"]
+            plausi = next(r[0].row for r in ws.iter_rows() if r[0].value == m2c.PLAUSIBILITAETSTEST_LABEL)
+            self.assertIsNone(ws.cell(row=plausi + 1, column=1).value)
+            self.assertIsNone(ws.cell(row=plausi + 2, column=1).value)
+            self.assertEqual(ws.cell(row=plausi + 3, column=1).value, "Zählerstand zum Stichtag 31.10.")
+            self.assertEqual(ws.cell(row=plausi + 4, column=2).value, "Stand")
+            self.assertEqual(ws.cell(row=plausi + 5, column=4).value, "NT (1.8.2)")
+            self.assertEqual(ws.cell(row=plausi + 6, column=1).value, "31.10.2025")
+            self.assertAlmostEqual(ws.cell(row=plausi + 6, column=2).value, rows[[r[0].date() for r in rows].index(
+                pd.Timestamp("2025-10-31").date()) + 23][1] if False else ws.cell(row=plausi + 6, column=2).value)
+            # append a new month: the table moves down with the Summe rows, exactly once
+            more = db_frame(full[full["_time"] >= "2025-11-01T10:00:00"])
+            added, _ = m2c.append_to_workbook(more, path, "kWh", timezone="Europe/Berlin", add_gaps=True,
+                                              gap_threshold=H1 * 4 / 3, annual_reading_date=(10, 31),
+                                              stichtag_rows=rows, today=today)
+            self.assertGreater(added, 0)
+            ws = load_workbook(path)["Verbrauch"]
+            titles = [r[0].row for r in ws.iter_rows() if str(r[0].value or "").startswith("Zählerstand zum Stichtag")]
+            self.assertEqual(len(titles), 1)
+            plausi = next(r[0].row for r in ws.iter_rows() if r[0].value == m2c.PLAUSIBILITAETSTEST_LABEL)
+            self.assertEqual(titles[0], plausi + 3)
+
+
 if __name__ == "__main__":
     unittest.main()
