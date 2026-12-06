@@ -1545,7 +1545,6 @@ def merge_month_sheet(ws, month_df, header_style, timezone='Europe/Berlin', gap_
     export in the same run.
     """
     vcols = value_columns(month_df)
-    multi = len(vcols) > 1
     existing = read_month_rows(ws)
     if existing and len(existing[0][2]) != len(vcols):
         raise ValueError(
@@ -1553,14 +1552,27 @@ def merge_month_sheet(ws, month_df, header_style, timezone='Europe/Berlin', gap_
             f"{len(vcols)} - a database workbook and an SMGW workbook cannot be merged"
         )
 
-    # SMGW sheets: a reading is known by its time string. Database sheets
-    # also carry the Gesamt value in the key: in the repeated hour of the
-    # autumn DST change the local time of two different readings is
-    # identical, and only the value tells them apart.
-    def dup_key(time_str, values):
-        return (time_str, round(values[0], 6)) if multi else time_str
+    # A reading is known by its time string - except in the repeated hour of the
+    # autumn DST change, where two different readings have the same local time
+    # (02:00:01 CEST and 02:00:01 CET). There the first register's value is part
+    # of the key, otherwise the second pass would be dropped as a "duplicate".
+    tz = pytz.timezone(timezone)
 
-    known = {dup_key(r[1], r[2]) for r in existing}
+    def is_ambiguous(dt):
+        if hasattr(dt, "to_pydatetime"):      # pytz ignores is_dst=None for a pandas Timestamp
+            dt = dt.to_pydatetime()
+        try:
+            tz.localize(dt, is_dst=None)
+            return False
+        except pytz.exceptions.AmbiguousTimeError:
+            return True
+        except pytz.exceptions.NonExistentTimeError:
+            return False
+
+    def dup_key(dt, time_str, values):
+        return (time_str, round(values[0], 6)) if is_ambiguous(dt) else time_str
+
+    known = {dup_key(r[0], r[1], r[2]) for r in existing}
     time_idx = month_df.columns.get_loc('_time')
     value_idxs = [month_df.columns.get_loc(c) for c in vcols]
     meas_idx = month_df.columns.get_loc('_measurement')
@@ -1570,19 +1582,33 @@ def merge_month_sheet(ws, month_df, header_style, timezone='Europe/Berlin', gap_
         dt = row[time_idx]
         time_str = dt.strftime("%d.%m.%Y %H:%M:%S")
         values = tuple(row[i] for i in value_idxs)
-        key = dup_key(time_str, values)
+        key = dup_key(dt, time_str, values)
         if key in known:
             continue
         existing.append((dt, time_str, values, row[meas_idx]))
         known.add(key)
         added += 1
 
-    if multi:
-        # Cumulative registers only grow: the value orders the two passes
-        # through the repeated autumn hour that share one local time.
-        existing.sort(key=lambda r: (r[0], r[2][0]), reverse=True)
-    else:
-        existing.sort(key=lambda r: r[0], reverse=True)
+    # Newest first by real time. Sorting by the local time alone would interleave the two passes
+    # through the repeated hour (02:45, 02:45, 02:30, 02:30, ...). A cumulative register only
+    # grows, so of two readings with the same ambiguous local time the lower value is the first
+    # (summer time) pass.
+    first_pass = {}
+    by_time = {}
+    for r in existing:
+        if is_ambiguous(r[0]):
+            by_time.setdefault(r[1], []).append(r)
+    for group in by_time.values():
+        group.sort(key=lambda r: r[2][0])
+        first_pass[id(group[0])] = True
+        for r in group[1:]:
+            first_pass[id(r)] = False
+
+    def real_time(r):
+        dt = r[0].to_pydatetime() if hasattr(r[0], "to_pydatetime") else r[0]
+        return tz.localize(dt, is_dst=first_pass.get(id(r), False)).astimezone(pytz.utc)
+
+    existing.sort(key=real_time, reverse=True)
     if added:
         write_month_rows(ws, existing, header_style)
 

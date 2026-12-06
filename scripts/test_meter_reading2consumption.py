@@ -235,6 +235,42 @@ class DatabaseSource(unittest.TestCase):
             self.assertEqual(len(m2c.find_gaps(times, threshold=thr)), expected)
 
 
+class SmgwRepeatedHour(unittest.TestCase):
+    def frame(self, start, end):
+        text = smgw_csv(start, end)
+        df = pd.read_csv(__import__("io").StringIO(text), delimiter=";", parse_dates=["_time"])
+        df = m2c.process_dataframe(df, 1, "Europe/Berlin", 10000)
+        df = m2c.convert_to_timezone(df, "Europe/Berlin")
+        df["_time"] = df["_time"].dt.tz_localize(None)
+        return df
+
+    def test_merge_keeps_both_passes_through_the_repeated_hour(self):
+        full = self.frame("2025-10-20T00:00:01", "2025-10-26T06:00:01")   # one continuous register
+        cut = pd.Timestamp("2025-10-25 22:00:00")                           # local, before the DST night
+        first, night = full[full["_time"] < cut], full[full["_time"] >= cut]
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "out"))
+            src = os.path.join(tmp, "in.csv")
+            with open(src, "w") as fh:
+                fh.write(smgw_csv("2025-10-20T00:00:01", "2025-10-25T19:45:01"))
+            subprocess.run([sys.executable, os.path.join(HERE, "meter_reading2consumption.py"), "--file", src,
+                            "--delimiter", ";", "--time-col", "_time", "--value-col", "_value",
+                            "--measurement-col", "_measurement", "--divisor", "10000",
+                            "--output", os.path.join(tmp, "out"), "--log-level", "ERROR"],
+                           check=True, capture_output=True)
+            path = os.path.join(tmp, "out", os.listdir(os.path.join(tmp, "out"))[0])
+            added, _ = m2c.append_to_workbook(night, path, "kWh", timezone="Europe/Berlin")
+            ws = load_workbook(path)["2025_10"]
+            times = [r[0] for r in ws.iter_rows(min_row=2, values_only=True)]
+            for hhmmss in ("02:00:01", "02:15:01", "02:30:01", "02:45:01"):
+                self.assertEqual(sum(t.endswith(hhmmss) and t.startswith("26.10.2025") for t in times), 2, hhmmss)
+            # repeating the merge changes nothing; newest first by real time = value falls going down
+            again, _ = m2c.append_to_workbook(night, path, "kWh", timezone="Europe/Berlin")
+            self.assertEqual(again, 0)
+            vals = [r[1] for r in load_workbook(path)["2025_10"].iter_rows(min_row=2, values_only=True)]
+            self.assertEqual(vals, sorted(vals, reverse=True))
+
+
 class Stichtag(unittest.TestCase):
     ROWS = [(pd.Timestamp("2025-10-30 23:59:40").to_pydatetime(), 100.0, 60.0, 40.0),
             (pd.Timestamp("2025-10-31 23:59:50").to_pydatetime(), 110.0, 66.0, 44.0),
