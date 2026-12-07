@@ -7,6 +7,9 @@ the database (no external cron job needed for the rollups themselves).
 See `../../acquisition/tasmota-ir/` for how readings get here, and
 `../../presentation/email/` for a report that reads the rollup tables.
 
+The rtl_433 radio frames (sensors, remote controls, other devices) have their own tables and the
+telegraf routing that fills them: see `rtl_433/README.md`.
+
 Optional: `temperature/` rolls up the readings of an rtl_433 temperature sensor into time-weighted
 hourly / daily / ... / yearly averages (see `temperature/README.md`). It is independent of the meter
 tables and not needed for the consumption roll-ups.

@@ -1,0 +1,201 @@
+# Telegraf: routing of rtl_433 frames (see README.md in this folder).
+#
+# Example, not a complete config. Put the processor after the MQTT input that reads the rtl_433
+# events (metric name "rtl_433_events") and the output blocks next to your other outputs.
+# Replace <db_user>, <db_password> and <db_name>. Every table has its OWN [[outputs.sql]]: a
+# failing INSERT is retried with the whole batch, so one bad metric cannot block the other tables.
+#
+# Adding a column to rtl_433_events: add the column FIRST (schema_rtl_433.sql), then the field to
+# RTL_433_KNOWN_FIELDS, then restart telegraf - never the other way round.
+
+[[processors.starlark]]
+  source = '''
+load("json.star", "json")
+
+# Fields that have a column in table rtl_433_events. Everything else is moved to
+# rtl_433_unknown. When you add a column to the table, add the field here too.
+RTL_433_KNOWN_FIELDS = [
+    "model", "id", "channel", "battery_ok",
+    "temperature_F", "temperature_C", "humidity", "mic", "button", "status",
+    "moisture", "transmit",
+]
+
+# Fields with a NOT NULL column in rtl_433_events. A frame without one of them
+# would make the INSERT fail, so such a frame goes completely to rtl_433_unknown.
+RTL_433_REQUIRED_FIELDS = ["model", "id", "channel"]
+
+# Models with their own table (rtl_433_remote, see rtl_433_remote.sql): the metric is renamed
+# and goes to its own [[outputs.sql]]. No dedup: pressing the same button twice must count twice.
+# One button press sends several identical frames within a second; repeats of the same frame
+# within REMOTE_REPEAT_NS are dropped.
+REMOTE_MODELS = ["Generic-Remote", "Markisol"]
+REMOTE_KNOWN_FIELDS = ["model", "id", "channel", "cmd", "tristate", "control", "zone"]
+# Required fields per model: a frame without one of them goes completely to rtl_433_unknown.
+REMOTE_REQUIRED_FIELDS = {"Generic-Remote": ["model", "id", "cmd"], "Markisol": ["model", "id", "control"]}
+REMOTE_REPEAT_NS = 2 * 1000 * 1000 * 1000
+
+# Known devices with their own table each (one typed column per JSON field). Key = rtl_433 model,
+# value = [table, allowed fields, required fields]. Fields outside the list go to rtl_433_unknown (alarm),
+# a frame without a required field goes completely to rtl_433_unknown. Repeats within REMOTE_REPEAT_NS are dropped.
+DEVICE_MODELS = {
+    "Smoke-GS558": ["rtl_433_dev_smoke_gs558", ["model", "id", "unit", "learn", "code"], ["model", "id"]],
+    "Secplus-v1": ["rtl_433_dev_secplus_v1", ["model", "id", "id0", "id1", "switch_id", "pad_id", "pin", "remote_id", "button_id", "fixed", "rolling"], ["model", "id"]],
+    "Regency-Remote": ["rtl_433_dev_regency_remote", ["model", "type", "channel", "command", "value", "mic"], ["model", "channel"]],
+}
+
+# Doorbell: one ntfy message per ring (metric ring_notify -> [[outputs.http]]). One press sends ~13 frames
+# within 1 s plus a repeat ~20 s later, so frames of the same remote within RING_COOLDOWN_NS count as one ring.
+RING_IDS = []   # ids of a doorbell remote: one ntfy message per ring (metric ring_notify, needs an [[outputs.http]])
+RING_COOLDOWN_NS = 60 * 1000 * 1000 * 1000
+
+state = {}
+
+def make_unknown(metric, payload, name = "rtl_433_unknown"):
+    u = Metric(name)
+    u.time = metric.time
+    for k, v in metric.tags.items():
+        u.tags[k] = v
+    u.fields["model"] = str(metric.fields.get("model", ""))
+    if "id" in metric.fields:
+        u.fields["id"] = metric.fields["id"]
+    u.fields["payload"] = json.encode(payload)
+    return u
+
+def apply(metric):
+    extra = []
+    if metric.name == "rtl_433_events" and metric.fields.get("model") in DEVICE_MODELS:
+        spec = DEVICE_MODELS[metric.fields.get("model")]
+        for k in list(metric.fields.keys()):
+            v = metric.fields[k]
+            if type(v) == "float" and v == int(v):
+                metric.fields[k] = int(v)   # json_v2 delivers numbers as floats
+        missing = [k for k in spec[2] if k not in metric.fields]
+        if missing:
+            payload = {k: v for k, v in metric.fields.items()}
+            payload["_missing_required"] = missing
+            return [make_unknown(metric, payload)]
+        unknown = {}
+        for k in list(metric.fields.keys()):
+            if k not in spec[1]:
+                unknown[k] = metric.fields.pop(k)
+        if unknown:
+            extra = [make_unknown(metric, unknown)]
+        key = "dev" + str(metric.fields)
+        last = state.get(key)
+        state[key] = metric.time
+        if last != None and metric.time - last < REMOTE_REPEAT_NS:
+            return extra   # repeated frame of the same press
+        metric.name = spec[0]
+        return [metric] + extra
+    if metric.name == "rtl_433_events" and metric.fields.get("model") in REMOTE_MODELS:
+        missing = [k for k in REMOTE_REQUIRED_FIELDS.get(metric.fields.get("model"), []) if k not in metric.fields]
+        if missing:
+            payload = {k: v for k, v in metric.fields.items()}
+            payload["_missing_required"] = missing
+            return [make_unknown(metric, payload)]
+        unknown = {}
+        for k in list(metric.fields.keys()):
+            if k not in REMOTE_KNOWN_FIELDS:
+                unknown[k] = metric.fields.pop(k)
+        if unknown:
+            extra = [make_unknown(metric, unknown)]
+        if metric.fields.get("id") in RING_IDS:
+            last_ring = state.get("ring_last")
+            if last_ring == None or metric.time - last_ring >= RING_COOLDOWN_NS:
+                state["ring_last"] = metric.time
+                ring = Metric("ring_notify")
+                ring.time = metric.time
+                ring.fields["id"] = metric.fields["id"]
+                extra.append(ring)
+        key = "remote" + str(metric.fields)
+        last = state.get(key)
+        state[key] = metric.time
+        if last != None and metric.time - last < REMOTE_REPEAT_NS:
+            return extra  # repeated frame of the same button press
+        metric.name = "rtl_433_remote"
+        return [metric] + extra
+    if metric.name == "rtl_433_events":
+        missing = [k for k in RTL_433_REQUIRED_FIELDS if k not in metric.fields]
+        if missing:
+            # Incomplete frame: keep everything, no dedup, nothing into rtl_433_events
+            payload = {k: v for k, v in metric.fields.items()}
+            payload["_missing_required"] = missing
+            return [make_unknown(metric, payload)]
+
+        # Unexpected extra fields: move them out, the rest stays in rtl_433_events
+        unknown = {}
+        for k in list(metric.fields.keys()):
+            if k not in RTL_433_KNOWN_FIELDS:
+                unknown[k] = metric.fields.pop(k)
+        if unknown:
+            extra = [make_unknown(metric, unknown)]
+
+    # Erstelle einen eindeutigen Key aus Tags + Feldern (ohne Zeitstempel)
+    key = str(metric.tags) + str([f for f in metric.fields.keys() if f != "time"])
+    
+    # Aktuelle Felder (ohne Zeitstempel)
+    current_fields = {k: v for k, v in metric.fields.items() if k != "time"}
+    
+    # Prüfe Änderung
+    if key in state:
+        if state[key] == current_fields:
+            return extra  # Keine Änderung → verwerfen (unbekannte Felder bleiben erhalten)
+
+    # Zustand aktualisieren und Metrik behalten
+    state[key] = current_fields
+    return [metric] + extra
+'''
+
+# Frames that cannot go into the specific table (new model, new field, missing required field).
+[[outputs.sql]]
+  namepass = ["rtl_433_unknown"]
+  driver = "mysql"
+  data_source_name = "<db_user>:<db_password>@tcp(localhost:3306)/<db_name>"
+  timestamp_column = "time"
+  init_sql = "SET sql_mode='ANSI_QUOTES';"
+
+# Known devices, one table each (DEVICE_MODELS)
+[[outputs.sql]]
+  namepass = ["rtl_433_dev_smoke_gs558"]
+  driver = "mysql"
+  data_source_name = "<db_user>:<db_password>@tcp(localhost:3306)/<db_name>"
+  timestamp_column = "time"
+  init_sql = "SET sql_mode='ANSI_QUOTES';"
+
+[[outputs.sql]]
+  namepass = ["rtl_433_dev_secplus_v1"]
+  driver = "mysql"
+  data_source_name = "<db_user>:<db_password>@tcp(localhost:3306)/<db_name>"
+  timestamp_column = "time"
+  init_sql = "SET sql_mode='ANSI_QUOTES';"
+
+[[outputs.sql]]
+  namepass = ["rtl_433_dev_regency_remote"]
+  driver = "mysql"
+  data_source_name = "<db_user>:<db_password>@tcp(localhost:3306)/<db_name>"
+  timestamp_column = "time"
+  init_sql = "SET sql_mode='ANSI_QUOTES';"
+
+# Remote controls (REMOTE_MODELS).
+[[outputs.sql]]
+  namepass = ["rtl_433_remote"]
+  driver = "mysql"
+  data_source_name = "<db_user>:<db_password>@tcp(localhost:3306)/<db_name>"
+  timestamp_column = "time"
+  init_sql = "SET sql_mode='ANSI_QUOTES';"
+
+# Sensors with known fields.
+[[outputs.sql]]
+  namepass = ["rtl_433_events"]
+  driver = "mysql"
+  data_source_name = "<db_user>:<db_password>@tcp(localhost:3306)/<db_name>"
+  timestamp_column = "time"
+  init_sql = "SET sql_mode='ANSI_QUOTES';"
+
+# Everything else (e.g. the meter): keep the rtl_433 metrics out of it, new names go in namedrop.
+[[outputs.sql]]
+  namedrop = ["rtl_433_events", "rtl_433_unknown", "rtl_433_remote", "rtl_433_dev_smoke_gs558", "rtl_433_dev_secplus_v1", "rtl_433_dev_regency_remote", "ring_notify"]
+  driver = "mysql"
+  data_source_name = "<db_user>:<db_password>@tcp(localhost:3306)/<db_name>"
+  timestamp_column = "time"
+  init_sql = "SET sql_mode='ANSI_QUOTES';"
