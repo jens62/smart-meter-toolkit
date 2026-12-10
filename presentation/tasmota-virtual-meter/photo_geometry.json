@@ -1,0 +1,310 @@
+{
+ "photos": {
+  "p181": {
+   "wipe": {
+    "closing": 15,
+    "threshold": 20,
+    "grow": 7,
+    "boxes": [
+     [
+      398,
+      172,
+      624,
+      252
+     ],
+     [
+      510,
+      250,
+      632,
+      324
+     ]
+    ]
+   },
+   "register": "1_8_1",
+   "rows": {
+    "kwh": {
+     "top": 178,
+     "height": 70,
+     "x0": 399.0,
+     "pitch": 38.5,
+     "width": 27.5,
+     "slant": 0.17,
+     "slots": 6,
+     "ink": [
+      0.604,
+      0.609,
+      0.677
+     ],
+     "blur": 0.8,
+     "unsharp": {
+      "radius": 0.8,
+      "amount": 1.0
+     },
+     "ink_slots": [
+      [
+       0.679,
+       0.695,
+       0.746
+      ],
+      [
+       0.717,
+       0.728,
+       0.781
+      ],
+      [
+       0.672,
+       0.666,
+       0.725
+      ],
+      [
+       0.537,
+       0.526,
+       0.59
+      ],
+      [
+       0.461,
+       0.468,
+       0.556
+      ],
+      [
+       0.476,
+       0.468,
+       0.558
+      ]
+     ]
+    },
+    "watt": {
+     "top": 252.5,
+     "height": 67,
+     "x0": 398.6,
+     "pitch": 38.5,
+     "width": 27.5,
+     "slant": 0.17,
+     "slots": 6,
+     "ink": [
+      0.425,
+      0.433,
+      0.518
+     ],
+     "blur": 0.8,
+     "unsharp": {
+      "radius": 1.2,
+      "amount": 0.6
+     },
+     "ink_slots": [
+      [
+       0.44,
+       0.444,
+       0.53
+      ],
+      [
+       0.44,
+       0.444,
+       0.53
+      ],
+      [
+       0.44,
+       0.444,
+       0.53
+      ],
+      [
+       0.44,
+       0.444,
+       0.53
+      ],
+      [
+       0.444,
+       0.454,
+       0.539
+      ],
+      [
+       0.389,
+       0.399,
+       0.484
+      ]
+     ]
+    }
+   }
+  },
+  "p182": {
+   "wipe": {
+    "closing": 15,
+    "threshold": 12,
+    "grow": 7,
+    "boxes": [
+     [
+      420,
+      176,
+      663,
+      256
+     ],
+     [
+      500,
+      254,
+      672,
+      334
+     ]
+    ]
+   },
+   "register": "1_8_2",
+   "rows": {
+    "kwh": {
+     "top": 179.5,
+     "height": 73,
+     "x0": 422.8,
+     "pitch": 40.5,
+     "width": 29.5,
+     "slant": 0.19,
+     "slots": 6,
+     "ink": [
+      0.356,
+      0.353,
+      0.365
+     ],
+     "blur": 0.8,
+     "unsharp": {
+      "radius": 1.8,
+      "amount": 0.6
+     },
+     "ink_slots": [
+      [
+       0.578,
+       0.572,
+       0.579
+      ],
+      [
+       0.32,
+       0.313,
+       0.315
+      ],
+      [
+       0.243,
+       0.247,
+       0.244
+      ],
+      [
+       0.222,
+       0.216,
+       0.242
+      ],
+      [
+       0.299,
+       0.299,
+       0.32
+      ],
+      [
+       0.42,
+       0.419,
+       0.427
+      ]
+     ]
+    },
+    "watt": {
+     "top": 257.5,
+     "height": 70,
+     "x0": 422.5,
+     "pitch": 40.5,
+     "width": 29.5,
+     "slant": 0.19,
+     "slots": 6,
+     "ink": [
+      0.171,
+      0.18,
+      0.174
+     ],
+     "blur": 0.8,
+     "unsharp": {
+      "radius": 1.8,
+      "amount": 0.6
+     },
+     "ink_slots": [
+      [
+       0.171,
+       0.18,
+       0.174
+      ],
+      [
+       0.171,
+       0.18,
+       0.174
+      ],
+      [
+       0.171,
+       0.18,
+       0.174
+      ],
+      [
+       0.171,
+       0.18,
+       0.174
+      ],
+      [
+       0.171,
+       0.18,
+       0.174
+      ],
+      [
+       0.171,
+       0.18,
+       0.174
+      ]
+     ]
+    }
+   }
+  }
+ },
+ "ink": {
+  "comment": "per row: ink = factor per colour channel by which the digit darkens the background (multiply), blur = Gaussian sigma in photo pixels; both fitted against the originals (see photo_assets/README note); unsharp = unsharp mask applied to the finished picture around the row (photo pixels), matches the edge sharpness of the original photo; ink_slots = ink factor per digit slot (the LCD contrast changes across the display), measured on the stroke cores"
+ },
+ "shape": {
+  "comment": "measured on the 2 and 4 of photo 1 (reference digit ref_w x ref_h px, unsheared); scaled to each row by width/height",
+  "ref_w": 27.5,
+  "ref_h": 67,
+  "bar_thickness": {
+   "a": 7.8,
+   "d": 7.6,
+   "g": 7.4
+  },
+  "bar_top": {
+   "a": 0.5,
+   "d": 59.2,
+   "g": 30.2
+  },
+  "bar_extent": {
+   "a": [
+    1.8,
+    23.4
+   ],
+   "d": [
+    2.8,
+    23.0
+   ],
+   "g": [
+    3.2,
+    22.4
+   ]
+  },
+  "post_thickness": 8.2,
+  "post_extent": {
+   "upper": [
+    4.4,
+    32.5
+   ],
+   "lower": [
+    35.5,
+    63.5
+   ]
+  },
+  "bevel_bar": {
+   "outer_back": 0.45,
+   "inner_back": 0.66,
+   "tip_offset": 0.38,
+   "mid_back": 0.5
+  },
+  "bevel_post": {
+   "outer_back": 0.36,
+   "inner_back": 0.68,
+   "tip_offset": 0.24
+  }
+ }
+}

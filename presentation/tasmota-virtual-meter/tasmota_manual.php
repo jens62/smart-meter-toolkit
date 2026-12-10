@@ -1,66 +1,22 @@
 <?php
 /**
  * Manual meter view: same display as tasmota_status.php, but for a chosen date/time.
- * - The meter readings (1.8.x ...) are looked up in the database (last reading at or before the chosen time),
- *   each can be overridden by hand. P is entered by hand.
+ * - The meter readings (1.8.x ...) and P are looked up in the database (last reading at or before the chosen time),
+ *   each can be overridden by hand.
  * - Download as SVG or JPEG, with or without the IR reading head.
  * Database access: manual_db.php (read-only user, see below). Without it, enter all values by hand.
  */
 
 $config = include('config.php');
 
-function decodeMeterNumber($hex) {
-    if (empty($hex) || strlen($hex) < 20) return "";
-    $sparte = hexdec(substr($hex, 2, 2));
-    $hersteller = hex2bin(substr($hex, 4, 6));
-    $block = str_pad(hexdec(substr($hex, 10, 2)), 2, "0", STR_PAD_LEFT);
-    $fabNumPadded = str_pad((string)hexdec(substr($hex, 12)), 8, "0", STR_PAD_LEFT);
-    return $sparte . " " . $hersteller . " " . $block . " " . substr($fabNumPadded, 0, 4) . " " . substr($fabNumPadded, 4, 4);
-}
+require_once __DIR__ . '/meter_db_lookup.php';
 
 // ---- Lookup: ?lookup=1&dt=2026-12-09T14:30:00 (local time, Europe/Berlin)
 if (isset($_GET['lookup'])) {
     header('Content-Type: application/json');
-    $out = ['ok' => false, 'values' => new stdClass(), 'meter' => '', 'time' => null, 'error' => null];
-    try {
-        $dbcfg = @include('manual_db.php');
-        if (!is_array($dbcfg)) throw new Exception('manual_db.php missing: enter the values by hand');
-        $dt = DateTime::createFromFormat('Y-m-d\TH:i:s', $_GET['dt'] ?? '', new DateTimeZone('Europe/Berlin'))
-           ?: DateTime::createFromFormat('Y-m-d\TH:i', $_GET['dt'] ?? '', new DateTimeZone('Europe/Berlin'));
-        if (!$dt) throw new Exception('invalid date/time');
-        $dt->setTimezone(new DateTimeZone('UTC'));
-        $db = new mysqli($dbcfg['host'], $dbcfg['user'], $dbcfg['password'], $dbcfg['database']);
-        $db->set_charset('utf8mb4');
-        $table = 'tasmota_DB2090_SENSOR';
-        $cols = [];
-        foreach ($config['metrics'] as $m) {
-            if (strpos($m['prefix'], '16_7_0') === 0) continue;               // P is manual
-            if (preg_match('/^[A-Za-z0-9_]+$/', $m['prefix'])) $cols[$m['prefix']] = 'SML_' . $m['prefix'];
-        }
-        $have = [];
-        $r = $db->query("SHOW COLUMNS FROM `$table`");
-        while ($row = $r->fetch_assoc()) $have[$row['Field']] = true;
-        $sel = [];
-        foreach ($cols as $p => $c) if (isset($have[$c])) $sel[] = "`$c` AS `$p`";
-        $sel[] = '`SML_96_1_0` AS meter_hex';
-        $sel[] = '`time` AS t';
-        $stmt = $db->prepare("SELECT " . implode(',', $sel) . " FROM `$table` WHERE `time` <= ? AND SML_1_8_0__Bezug_Gesamt IS NOT NULL ORDER BY `time` DESC LIMIT 1");
-        $utc = $dt->format('Y-m-d H:i:s');
-        $stmt->bind_param('s', $utc);
-        $stmt->execute();
-        $row = $stmt->get_result()->fetch_assoc();
-        if (!$row) throw new Exception('no reading at or before this time');
-        $t = new DateTime($row['t'], new DateTimeZone('UTC'));
-        $out['time'] = $t->setTimezone(new DateTimeZone('Europe/Berlin'))->format('Y-m-d H:i:s');
-        $out['meter'] = decodeMeterNumber($row['meter_hex'] ?? '');
-        $vals = [];
-        foreach ($cols as $p => $c) if (array_key_exists($p, $row) && $row[$p] !== null) $vals[$p] = (float)$row[$p];
-        $out['values'] = $vals ?: new stdClass();
-        $out['ok'] = true;
-    } catch (Throwable $e) {
-        $out['error'] = $e->getMessage();
-    }
-    echo json_encode($out);
+    $res = meter_lookup($config, $_GET['dt'] ?? '');
+    if (!$res['values']) $res['values'] = new stdClass();
+    echo json_encode($res);
     exit;
 }
 
@@ -99,8 +55,8 @@ $now = (new DateTime('now', new DateTimeZone('Europe/Berlin')))->format('Y-m-d\T
     <label>Date and time (Europe/Berlin)
         <input type="datetime-local" id="dt" step="1" value="<?php echo $now; ?>">
     </label>
-    <label>P (W), by hand
-        <input type="number" id="p" step="any" placeholder="e.g. 138,84" inputmode="decimal">
+    <label>P (W)
+        <input type="number" id="p" step="any" placeholder="from database" inputmode="decimal">
     </label>
     <div class="readings" id="readings"></div>
     <label class="check"><input type="checkbox" id="withHead" checked> with IR reading head</label>
@@ -188,7 +144,7 @@ function render() {
     configMetrics.forEach((m, index) => {
         let v = null;
         if (isP(m)) {
-            v = pVal === '' ? null : Number(pVal);
+            v = pVal !== '' ? Number(pVal) : (lookup.values[m.prefix] ?? null);
         } else {
             const inp = readingsBox.querySelector(`[data-prefix="${m.prefix}"]`);
             v = inp && inp.value !== '' ? Number(inp.value) : (lookup.values[m.prefix] ?? null);
