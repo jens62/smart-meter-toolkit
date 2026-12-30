@@ -140,3 +140,9 @@
   --monthly-dir "$SMGW_BASE_DIR"/archives/monthly \
   --lookback-months 3 \
   > "$SMGW_LOG_DIR"/monthly-assemble.log 2>&1
+
+# Every minute: ntfy alert (German, highest priority) when the meter readings in
+# MariaDB have not changed for more than 10 minutes, repeated hourly, and one
+# message when they change again. Runs on the database host, independent of the
+# jobs above; settings: scripts/meter-reading-alert.env.example
+* * * * * . ~/.config/meter-reading-alert.env && /usr/bin/python3 /path/to/smart-meter-toolkit/scripts/meter_reading_alert.py >> ~/meter-reading-alert.log 2>&1

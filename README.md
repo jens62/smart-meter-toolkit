@@ -134,6 +134,12 @@ Two scripts keep the raw `export_*.csv`/`.json`/`.xml`/`.cms` files from piling 
 
 Both are wired into `scripts/crontab.example` alongside the jobs above.
 
+### Alert when the meter readings stop
+
+`scripts/meter_reading_alert.py` runs from cron every minute on the database host and publishes to an [ntfy](https://ntfy.sh) server when the total counter (`SML_1_8_0`) in `tasmota_<device>_SENSOR` has not changed for more than 10 minutes, for example because the reading head came off the meter. It reminds every hour, sends one message when the values change again, and reports an unreachable database by the same rules. Messages are German and have the highest priority.
+
+It watches the counter rather than the age of the newest row, because a reader that lost the meter keeps sending its last values. Settings are environment variables (`scripts/meter-reading-alert.env.example`), the cron line is in `scripts/crontab.example`, `--dry-run` prints the message without sending or saving anything, and `scripts/test_meter_reading_alert.py` tests the decisions. It cannot report that the host itself is off.
+
 ## Additional scripts
 
 ### Normalizing raw CSV exports
