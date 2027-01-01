@@ -441,6 +441,33 @@ downtime-resilience reason as `daily-tar.sh`'s lookback. Run on day 2 of
 the month so the last day of the previous month has definitely been
 archived by `daily-tar.sh` first.
 
+## Export for MeterTwin
+
+### `export_metertwin.py`
+
+Writes the readings of one meter to MeterTwin's exchange format (JSON Lines), for electricity, water, gas and
+temperature, from MariaDB/MySQL or InfluxDB 2. The database is only read. It runs on a host that reaches the
+database, with `mysql.connector` or `pymysql` for MariaDB; InfluxDB needs no library. The login comes from the
+environment (`metertwin-export.env.example`, or for InfluxDB the shared `smgw-pipeline.env`).
+
+- `--column FIELD=NAME` names the column (MariaDB) or the measurement (InfluxDB, e.g. an openHAB item) of a
+  field: `total_m3` for water and gas, `temperature_C`, `temperature_C_min`, `temperature_C_max`, or
+  `1.8.0` … `2.8.2`, `power_W`, `L1_W` … `L3_V`.
+- A telegraf electricity table needs no `--column`: the SML columns and the meter number are found by themselves.
+- Rollup tables have the time in another column: `--time-column time_utc` for the consumption tables,
+  `--time-column period_end_utc --column temperature_C=avg_temp_c --column temperature_C_min=min_temp_c
+  --column temperature_C_max=max_temp_c` for the temperature tables.
+- `--from`, `--to` limit the span, `--factor` converts counters (e.g. `0.001` for litres).
+- A counter of 0 or an empty value leaves the field out; a row without any required value is skipped and counted.
+
+```bash
+set -a; . ~/.config/smgw-pipeline.env; set +a
+INFLUXDB_BUCKET='<bucket>' python3 export_metertwin.py --source influxdb --kind gas \
+    --column total_m3=<measurement> --meter <meter> --output gas.jsonl
+```
+
+Load the file in MeterTwin with its import of readings, into a meter of the same kind.
+
 ## Cross-checking against InfluxDB
 
 ### `compare_influxdb_gaps.py`

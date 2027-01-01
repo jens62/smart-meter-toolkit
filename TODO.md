@@ -242,6 +242,6 @@ cause is genuinely unknown, not just unfixed.
 
 ## 12. Export meter readings for import into MeterTwin
 
-Requirement: [`docs/requirements/metertwin-export.md`](docs/requirements/metertwin-export.md). Not built.
+Requirement: [`docs/requirements/metertwin-export.md`](docs/requirements/metertwin-export.md). Built.
 
-- [ ] Write the export script for electricity, water, gas and temperature.
+- [x] Write the export script for electricity, water, gas and temperature.

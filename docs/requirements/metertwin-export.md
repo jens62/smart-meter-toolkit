@@ -1,10 +1,12 @@
-# Requirement: export meter readings from MariaDB for import into MeterTwin
+# Requirement: export meter readings from MariaDB or InfluxDB for import into MeterTwin
 
-Status: open, not built.
+Status: built as `scripts/export_metertwin.py` (2027-01-01). Tried against the live databases: electricity (every
+reading and the daily rollup) and temperature (hourly rollup) from MariaDB, gas from InfluxDB, whose file MeterTwin
+accepts in the preview of its import. Not tried: water as a run of the script, and raw temperature tables.
 
 ## Statement
 
-A script of the toolkit reads the readings of one meter from the MariaDB database and writes them to a file in
+A script of the toolkit reads the readings of one meter from the MariaDB or the InfluxDB database and writes them to a file in
 MeterTwin's exchange format, for electricity, water, gas and temperature.
 
 ## The format
@@ -37,7 +39,8 @@ with `format` `metertwin-readings`, `version` `1`, `kind` and optionally `meter`
 | electricity, every reading | the raw table `tasmota_<device>_SENSOR`: `time` (UTC) | `SML_1_8_0__Bezug_Gesamt`, `..._HT`, `..._NT` → `1.8.0`, `1.8.1`, `1.8.2`; `SML_2_8_0` → `2.8.0`; `SML_16_7_0` → `power_W`; `SML_36_7_0`, `SML_56_7_0`, `SML_76_7_0` → `L1_W` to `L3_W`; `SML_32_7_0`, `SML_52_7_0`, `SML_72_7_0` → `L1_V` to `L3_V` |
 | electricity, per hour or day | `tasmota_<device>_SENSOR_CONSUMPTION_hourly` / `_daily`: `time_utc`, the time of the period's last reading | the `Bezug` registers only; rows without `time_utc` are reported |
 | temperature, every reading or per hour | the table of the rtl_433 sensor, or `rtl_433_TEMPERATURE_hourly` and the like | `temperature_C`, with minimum and maximum where the table has them |
-| water, gas | a table and its time and counter columns, named in the source's configuration; the toolkit's schema has no table of its own for them | counter → `total_m3` |
+| water, gas from InfluxDB | one measurement per meter (for example an openHAB item), field `value` | value → `total_m3` |
+| water, gas from MariaDB | a table and its time and counter columns, named in the source's configuration; the toolkit's schema has no table of its own for them | counter → `total_m3` |
 
 The meter number for the first line of an electricity file is decoded from `SML_96_1_0`, as the daily report does.
 
@@ -56,3 +59,5 @@ tests or the examples.
 The owner (2027-01-01): "i want tu load the data from the maria db [...]. But we need to define an exchange format."
 and "write to server script to smart-meter-toolkit. It does not belong to metertwin. In metertwin just the file
 import with a defined structure should live. make sure that it handled all kind of meters, not only electricity."
+
+InfluxDB was added as a source on 2027-01-01, when the gas and water history turned out to be there.
