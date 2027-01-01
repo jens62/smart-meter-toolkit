@@ -239,3 +239,9 @@ cause is genuinely unknown, not just unfixed.
       never goes through cron's own `%`-mangling step. Fixed by escaping
       as `\%` in `scripts/crontab.example` and in the deployed crontab on
       `ubuntu24-studio`.
+
+## 12. Export meter readings for import into MeterTwin
+
+Requirement: [`docs/requirements/metertwin-export.md`](docs/requirements/metertwin-export.md). Not built.
+
+- [ ] Write the export script for electricity, water, gas and temperature.
